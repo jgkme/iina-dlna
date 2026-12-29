@@ -17,7 +17,7 @@
 
 * **Automatic discovery** of UPnP/DLNA media servers on your local network, such as MiniDLNA
 * **Remote servers** added by address, including libraries reached over Tailscale or another VPN
-* **Download to your Mac** one video or a batch, with progress and cancel controls
+* **Download to your Mac** a single video, a batch, or a whole folder, with progress and cancel controls
 * **Auto-play next** in natural episode order, with working next and previous controls
 * **Browse and search** folders, sort by title, duration, date, or size, and choose which columns to show
 * **Favorites** for quick access to the folders you use most
@@ -37,7 +37,11 @@ Click **+** next to the device list and enter the server's description URL, for 
 
 ### Download videos
 
-Select a video and click **Download**, or right-click it and choose **Download…**. Hold ⌘ or ⇧ to select several videos and save them into one folder. Downloads keep running while you watch something else.
+Select a video and click **Download**, or right-click it and choose **Download…**. Hold ⌘ or ⇧ to select several videos and save them into one folder.
+
+To download a whole folder, select it and click **Download**, or right-click it and choose **Download Folder…**. Its subfolders are kept, and you see the number of files and their total size before anything is downloaded. Right-click an empty area inside a folder to download the folder you're viewing.
+
+Downloads keep running while you watch something else.
 
 ### Favorites and settings
 

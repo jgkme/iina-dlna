@@ -954,16 +954,52 @@ class UPnPBrowserWindowController: NSWindowController {
 
   private func selectedDownloadableItems() -> [UPnPItem] {
     guard let outlineView = contentOutlineView else { return [] }
-    return outlineView.selectedRowIndexes
+    let selected = outlineView.selectedRowIndexes
       .compactMap { outlineView.item(atRow: $0) as? UPnPItem }
-      .filter(UPnPDownloadManager.canDownload)
+      .filter(UPnPDownloadManager.canSelect)
+    let folderIDs = Set(selected.filter(\.isContainer).map(\.id))
+    guard !folderIDs.isEmpty else { return selected }
+    // Skip items that are already covered by a selected parent folder.
+    return selected.filter { item in
+      var parent = outlineView.parent(forItem: item) as? UPnPItem
+      while let folder = parent {
+        if folderIDs.contains(folder.id) { return false }
+        parent = outlineView.parent(forItem: folder) as? UPnPItem
+      }
+      return true
+    }
   }
 
   /// The items a context-menu download applies to: the whole selection when the clicked row is part of it.
   fileprivate func downloadTargets(for item: UPnPItem) -> [UPnPItem] {
-    guard UPnPDownloadManager.canDownload(item) else { return [] }
-    let selected = selectedDownloadableItems()
-    return selected.contains { $0.id == item.id } ? selected : [item]
+    guard UPnPDownloadManager.canSelect(item) else { return [] }
+    guard let outlineView = contentOutlineView else { return [item] }
+    let row = outlineView.row(forItem: item)
+    guard row >= 0, outlineView.isRowSelected(row) else { return [item] }
+    return selectedDownloadableItems()
+  }
+
+  fileprivate func downloadMenuItem(for item: UPnPItem) -> NSMenuItem? {
+    let targets = downloadTargets(for: item)
+    guard let first = targets.first else { return nil }
+    let title: String
+    if targets.count > 1 {
+      title = String(format: upnpString("upnp.download.menu_batch", "Download %d Items…"), targets.count)
+    } else if first.isContainer {
+      title = upnpString("upnp.download.menu_folder", "Download Folder…")
+    } else {
+      title = upnpString("upnp.download.menu", "Download…")
+    }
+    let menuItem = NSMenuItem(title: title, action: #selector(contextMenuDownload(_:)), keyEquivalent: "")
+    menuItem.target = self
+    return menuItem
+  }
+
+  @objc fileprivate func downloadCurrentFolder(_ sender: NSMenuItem) {
+    let empty = UPnPItem.ItemMetadata(artist: nil, album: nil, genre: nil, duration: nil, size: nil, mimeType: nil, resolution: nil, bitrate: nil, date: nil, author: nil, description: nil, albumArtURL: nil)
+    startDownload(of: [UPnPItem(id: currentContainerID, title: currentContainerTitle, itemType: .container,
+                                resourceURL: nil, parentID: containerParentByID[currentContainerID] ?? "0",
+                                metadata: empty)])
   }
 
   @objc private func downloadSelectedItems() {
@@ -987,10 +1023,17 @@ class UPnPBrowserWindowController: NSWindowController {
 
   private func startDownload(of items: [UPnPItem]) {
     guard let window, let first = items.first else { return }
-    if items.count == 1 {
+    if items.contains(where: \.isContainer) {
+      guard let device = selectedDevice else { return }
+      UPnPDownloadManager.shared.startScan(of: items, device: device) { [weak self] plan in
+        guard let self, let window = self.window else { return }
+        if !window.isVisible, !window.isMiniaturized { self.showWindow(nil) }
+        self.chooseFolder(for: plan, in: window)
+      }
+    } else if items.count == 1 {
       chooseFile(for: first, in: window)
     } else {
-      chooseFolder(for: items, in: window)
+      chooseFolder(for: UPnPDownloadPlan(files: items), in: window)
     }
   }
 
@@ -1016,35 +1059,27 @@ class UPnPBrowserWindowController: NSWindowController {
     }
   }
 
-  private func chooseFolder(for items: [UPnPItem], in window: NSWindow) {
+  private func chooseFolder(for plan: UPnPDownloadPlan, in window: NSWindow) {
     let panel = NSOpenPanel()
     panel.canChooseFiles = false
     panel.canChooseDirectories = true
     panel.canCreateDirectories = true
     panel.directoryURL = downloadDirectory
-    panel.message = String(format: upnpString("upnp.download.choose_folder", "Choose a folder for %d files"), items.count)
+    let count = plan.entries.count
+    if plan.totalSize > 0 {
+      let size = ByteCountFormatter.string(fromByteCount: plan.totalSize, countStyle: .file)
+      panel.message = String(format: upnpString("upnp.download.choose_folder_size", "Choose a folder for %d files (%@)"), count, size)
+    } else {
+      panel.message = String(format: upnpString("upnp.download.choose_folder", "Choose a folder for %d files"), count)
+    }
     panel.prompt = upnpString("upnp.download.button", "Download")
     panel.beginSheetModal(for: window) { response in
       guard response == .OK, let folder = panel.url else { return }
       UPnPPreferences.set(folder.path, forKey: UPnPPreferences.Key.downloadDirectory)
       let manager = UPnPDownloadManager.shared
-      var taken = Set<String>()
-      let requests = items.compactMap { item -> UPnPDownloadManager.Request? in
-        guard let source = item.resourceURL else { return nil }
-        let proposed = folder.appendingPathComponent(UPnPDownloadNaming.suggestedFileName(for: item))
-        let destination = UPnPDownloadNaming.uniqueURL(for: proposed) {
-          taken.contains($0.path.lowercased()) || manager.isReserved($0) || FileManager.default.fileExists(atPath: $0.path)
-        }
-        taken.insert(destination.path.lowercased())
-        return UPnPDownloadManager.Request(
-          source: source,
-          destination: destination,
-          expectedSize: item.metadata.size,
-          overwrite: false,
-          inferExtension: UPnPDownloadNaming.fileExtension(for: item) == nil
-        )
-      }
-      manager.enqueue(requests)
+      manager.enqueue(plan.requests(in: folder) {
+        manager.isReserved($0) || FileManager.default.fileExists(atPath: $0.path)
+      })
     }
   }
 
@@ -2069,6 +2104,11 @@ extension UPnPBrowserWindowController: NSMenuDelegate {
     guard clickedRow >= 0 else {
       menu.removeAllItems()
       appendRemoveCurrentFavoriteItem(to: menu)
+      if selectedDevice != nil, currentContainerID != "0", !isShowingSearchResults {
+        menu.addItem(withTitle: upnpString("upnp.download.menu_current_folder", "Download This Folder…"),
+                     action: #selector(downloadCurrentFolder(_:)), keyEquivalent: "").target = self
+        menu.addItem(NSMenuItem.separator())
+      }
       menu.addItem(withTitle: NSLocalizedString("upnp.browser.menu.select_all", comment: "Select All"), action: #selector(selectAllItems(_:)), keyEquivalent: "a")
       menu.addItem(NSMenuItem.separator())
       menu.addItem(withTitle: NSLocalizedString("upnp.browser.menu.expand_all", comment: "Expand All"), action: #selector(expandAll(_:)), keyEquivalent: "")
@@ -2085,17 +2125,15 @@ extension UPnPBrowserWindowController: NSMenuDelegate {
     
     if item.isPlayable {
       menu.addItem(withTitle: NSLocalizedString("upnp.browser.menu.play", comment: "Play"), action: #selector(contextMenuPlay(_:)), keyEquivalent: "")
-      let downloadCount = downloadTargets(for: item).count
-      if downloadCount > 0 {
-        let title = downloadCount > 1
-          ? String(format: upnpString("upnp.download.menu_batch", "Download %d Items…"), downloadCount)
-          : upnpString("upnp.download.menu", "Download…")
-        menu.addItem(withTitle: title, action: #selector(contextMenuDownload(_:)), keyEquivalent: "").target = self
-      }
+      if let downloadItem = downloadMenuItem(for: item) { menu.addItem(downloadItem) }
       menu.addItem(NSMenuItem.separator())
     }
     
     if item.isContainer, let device = selectedDevice {
+      if let downloadItem = downloadMenuItem(for: item) {
+        menu.addItem(downloadItem)
+        menu.addItem(NSMenuItem.separator())
+      }
       let isFavorite = favorites.contains { fav in
         fav.deviceID == device.id && fav.containerID == item.id
       }

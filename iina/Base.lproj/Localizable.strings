@@ -791,6 +791,13 @@
 "upnp.download.choose_folder" = "Choose a folder for %d files";
 "upnp.download.menu_batch" = "Download %d Items…";
 "upnp.download.menu" = "Download…";
+"upnp.download.error.too_large" = "This folder has too many files or subfolders. Try a smaller folder.";
+"upnp.download.scan_items" = "%d items";
+"upnp.download.error.empty" = "There are no files to download.";
+"upnp.download.scanning" = "Looking for files in %@… %d found";
+"upnp.download.menu_folder" = "Download Folder…";
+"upnp.download.choose_folder_size" = "Choose a folder for %d files (%@)";
+"upnp.download.menu_current_folder" = "Download This Folder…";
 // Log window
 "logwindow.all_subsystems" = "All subsystems";
 "logwindow.title" = "Log Viewer";

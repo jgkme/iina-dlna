@@ -94,6 +94,22 @@ enum UPnPDownloadNaming {
     return "\(name).\(ext)"
   }
 
+  static func folderName(for item: UPnPItem) -> String {
+    let name = sanitize(item.title)
+    return name.isEmpty ? "DLNA Folder" : name
+  }
+
+  /// Returns `name`, or a numbered variant such as "Season 1 2" when that name is taken.
+  static func uniqueFolderName(_ name: String, isTaken: (String) -> Bool) -> String {
+    var candidate = name
+    var index = 2
+    while isTaken(candidate) {
+      candidate = "\(name) \(index)"
+      index += 1
+    }
+    return candidate
+  }
+
   static func sanitize(_ raw: String) -> String {
     let forbidden = CharacterSet(charactersIn: "/:\\").union(.controlCharacters).union(.newlines)
     var name = raw.components(separatedBy: forbidden).joined(separator: "-")
@@ -121,6 +137,121 @@ enum UPnPDownloadNaming {
   }
 }
 
+// MARK: - Folder scanning
+
+/// The files found inside a selection of DLNA folders and items, with their relative layout.
+struct UPnPDownloadPlan {
+  struct Entry {
+    let item: UPnPItem
+    /// Folder names leading to the file, outermost first. Empty for individually selected files.
+    let folders: [String]
+  }
+
+  enum ScanError: LocalizedError {
+    case tooLarge
+
+    var errorDescription: String? {
+      upnpString("upnp.download.error.too_large", "This folder has too many files or subfolders. Try a smaller folder.")
+    }
+  }
+
+  private(set) var entries: [Entry] = []
+
+  private init() {}
+
+  init(files: [UPnPItem]) {
+    entries = files.map { Entry(item: $0, folders: []) }
+  }
+
+  var totalSize: Int64 { entries.reduce(0) { $0 + max($1.item.metadata.size ?? 0, 0) } }
+
+  private static let maxDepth = 20
+  private static let maxFolders = 2000
+  private static let maxFiles = 20000
+
+  static func scan(_ selection: [UPnPItem],
+                   browse: (String) async throws -> [UPnPItem],
+                   onProgress: (Int) async -> Void) async throws -> UPnPDownloadPlan {
+    var plan = UPnPDownloadPlan()
+    var visitedFolders = 0
+
+    func collect(_ items: [UPnPItem], path: [String], ancestors: Set<String>) async throws {
+      guard path.count <= maxDepth else { throw ScanError.tooLarge }
+      let sorted = items.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+      var seenSources = Set<URL>()
+      var folderNames = Set<String>()
+      for item in sorted {
+        try Task.checkCancellation()
+        if item.isContainer {
+          guard !ancestors.contains(item.id) else { continue }
+          visitedFolders += 1
+          guard visitedFolders <= maxFolders else { throw ScanError.tooLarge }
+          let children = try await browse(item.id)
+          try Task.checkCancellation()
+          let name = UPnPDownloadNaming.uniqueFolderName(UPnPDownloadNaming.folderName(for: item)) {
+            folderNames.contains($0.lowercased())
+          }
+          folderNames.insert(name.lowercased())
+          try await collect(children, path: path + [name], ancestors: ancestors.union([item.id]))
+        } else if UPnPDownloadManager.canDownload(item), let source = item.resourceURL,
+                  seenSources.insert(source).inserted {
+          guard plan.entries.count < maxFiles else { throw ScanError.tooLarge }
+          plan.entries.append(Entry(item: item, folders: path))
+        }
+      }
+      await onProgress(plan.entries.count)
+    }
+
+    try await collect(selection, path: [], ancestors: [])
+    return plan
+  }
+
+  /// Maps the plan into `destination`. Top-level folders and files never merge into or replace existing ones.
+  func requests(in destination: URL, isTaken: (URL) -> Bool) -> [UPnPDownloadManager.Request] {
+    var taken = Set<String>()
+    func unavailable(_ url: URL) -> Bool { taken.contains(url.path.lowercased()) || isTaken(url) }
+
+    var roots: [String: URL] = [:]
+    for root in entries.compactMap({ $0.folders.first }) where roots[root] == nil {
+      let name = UPnPDownloadNaming.uniqueFolderName(root) { unavailable(destination.appendingPathComponent($0)) }
+      let url = destination.appendingPathComponent(name, isDirectory: true)
+      taken.insert(url.path.lowercased())
+      roots[root] = url
+    }
+
+    func folderURL(_ entry: Entry) -> URL {
+      let root = entry.folders.first.flatMap { roots[$0] }
+      return entry.folders.dropFirst().reduce(root ?? destination) {
+        $0.appendingPathComponent($1, isDirectory: true)
+      }
+    }
+    for entry in entries where entry.folders.count > 1 {
+      var folder = folderURL(entry)
+      for _ in entry.folders.dropFirst() {
+        guard taken.insert(folder.path.lowercased()).inserted else { break }
+        folder = folder.deletingLastPathComponent()
+      }
+    }
+
+    return entries.compactMap { entry in
+      guard let source = entry.item.resourceURL else { return nil }
+      let root = entry.folders.first.flatMap { roots[$0] }
+      let folder = folderURL(entry)
+      let proposed = folder.appendingPathComponent(UPnPDownloadNaming.suggestedFileName(for: entry.item))
+      let file = UPnPDownloadNaming.uniqueURL(for: proposed, isTaken: unavailable)
+      taken.insert(file.path.lowercased())
+      return UPnPDownloadManager.Request(
+        source: source,
+        destination: file,
+        expectedSize: entry.item.metadata.size,
+        overwrite: false,
+        inferExtension: UPnPDownloadNaming.fileExtension(for: entry.item) == nil,
+        rootFolder: root
+      )
+    }
+  }
+}
+
 // MARK: - Download manager
 
 /// Downloads UPnP media to disk one file at a time.
@@ -139,6 +270,13 @@ final class UPnPDownloadManager: NSObject {
     let overwrite: Bool
     /// Add an extension from the HTTP response, for items whose format was unknown up front.
     var inferExtension = false
+    /// Top-level folder created for a folder download.
+    var rootFolder: URL?
+  }
+
+  struct Scan {
+    let name: String
+    var filesFound = 0
   }
 
   struct Progress {
@@ -151,6 +289,8 @@ final class UPnPDownloadManager: NSObject {
 
   struct Summary {
     var saved: [URL] = []
+    /// What to select in Finder: saved files, or the top-level folder that holds them.
+    var revealTargets: [URL] = []
     var failures: [(fileName: String, message: String)] = []
     var cancelled = false
   }
@@ -173,6 +313,8 @@ final class UPnPDownloadManager: NSObject {
   /// Result of the most recent batch, kept until dismissed or a new batch starts.
   private(set) var lastSummary: Summary?
   var isActive: Bool { current != nil }
+  private(set) var scan: Scan?
+  private var scanTask: Task<Void, Never>?
 
   private var queue: [Request] = []
   private var current: Request?
@@ -208,10 +350,76 @@ final class UPnPDownloadManager: NSObject {
     return scheme == "http" || scheme == "https"
   }
 
-  /// Whether a queued or running download will write to `url`.
+  static func canSelect(_ item: UPnPItem) -> Bool {
+    item.isContainer || canDownload(item)
+  }
+
+  /// Whether a queued or running download will write to `url` or inside it.
   func isReserved(_ url: URL) -> Bool {
     let path = url.standardizedFileURL.path.lowercased()
-    return ([current].compactMap { $0 } + queue).contains { $0.destination.standardizedFileURL.path.lowercased() == path }
+    return ([current].compactMap { $0 } + queue).contains {
+      let reserved = $0.destination.standardizedFileURL.path.lowercased()
+      return reserved == path || reserved.hasPrefix(path + "/")
+    }
+  }
+
+  /// Collects the files in `selection`. `completion` runs on the main thread only when files were found.
+  func startScan(of selection: [UPnPItem], device: UPnPDevice,
+                 completion: @escaping (UPnPDownloadPlan) -> Void) {
+    guard scanTask == nil, let first = selection.first else { return }
+    let name = selection.count == 1 ? first.title
+      : String(format: upnpString("upnp.download.scan_items", "%d items"), selection.count)
+    scan = Scan(name: name)
+    if current == nil { lastSummary = nil }
+    scanTask = Task { @MainActor in
+      do {
+        let plan = try await UPnPDownloadPlan.scan(selection, browse: {
+          try await UPnPManager.shared.browseContent(device: device, objectID: $0)
+        }, onProgress: { count in
+          await MainActor.run {
+            guard !Task.isCancelled else { return }
+            self.scan?.filesFound = count
+            self.notify()
+          }
+        })
+        guard !Task.isCancelled else { return }
+        self.endScan()
+        if plan.entries.isEmpty {
+          self.reportScanProblem(name, upnpString("upnp.download.error.empty", "There are no files to download."))
+        } else {
+          self.notify()
+          completion(plan)
+        }
+      } catch {
+        guard !Task.isCancelled else { return }
+        self.endScan()
+        Logger.log("Failed to scan \(name): \(error)", level: .error, subsystem: self.subsystem)
+        self.reportScanProblem(name, error.localizedDescription)
+      }
+    }
+    notify()
+  }
+
+  func cancelScan() {
+    guard let scanTask else { return }
+    scanTask.cancel()
+    endScan()
+    if current == nil { lastSummary = Summary(cancelled: true) }
+    notify()
+  }
+
+  private func endScan() {
+    scanTask = nil
+    scan = nil
+  }
+
+  private func reportScanProblem(_ name: String, _ message: String) {
+    if current != nil {
+      batch.failures.append((name, message))
+    } else {
+      lastSummary = Summary(failures: [(name, message)])
+    }
+    notify()
   }
 
   func enqueue(_ requests: [Request]) {
@@ -326,6 +534,10 @@ final class UPnPDownloadManager: NSObject {
       }
     }
 
+    if request.rootFolder != nil {
+      try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+    }
+
     if fileManager.fileExists(atPath: destination.path) {
       if overwrite {
         // replaceItemAt needs both files on the same volume.
@@ -382,6 +594,8 @@ extension UPnPDownloadManager: URLSessionDownloadDelegate {
       switch result {
       case .success(let saved):
         self.batch.saved.append(saved)
+        let target = request.rootFolder ?? saved
+        if !self.batch.revealTargets.contains(target) { self.batch.revealTargets.append(target) }
         Logger.log("Saved UPnP download to \(saved.path)", subsystem: self.subsystem)
       case .failure(let error):
         self.recordFailure(error, for: request)
@@ -479,7 +693,16 @@ final class UPnPDownloadBar: NSView {
   }
 
   @objc private func refresh() {
-    if let progress = manager.progress {
+    if let scan = manager.scan {
+      setVisible(true)
+      setText(String(format: upnpString("upnp.download.scanning", "Looking for files in %@… %d found"),
+                     scan.name, scan.filesFound), isError: false)
+      indicator.isHidden = false
+      indicator.isIndeterminate = true
+      indicator.startAnimation(nil)
+      revealButton.isHidden = true
+      actionButton.title = NSLocalizedString("general.cancel", comment: "Cancel")
+    } else if let progress = manager.progress {
       show(progress)
     } else if let summary = manager.lastSummary {
       show(summary)
@@ -552,12 +775,14 @@ final class UPnPDownloadBar: NSView {
   }
 
   @objc private func reveal() {
-    guard let saved = manager.lastSummary?.saved, !saved.isEmpty else { return }
-    NSWorkspace.shared.activateFileViewerSelecting(saved)
+    guard let targets = manager.lastSummary?.revealTargets, !targets.isEmpty else { return }
+    NSWorkspace.shared.activateFileViewerSelecting(targets)
   }
 
   @objc private func performAction() {
-    if manager.isActive {
+    if manager.scan != nil {
+      manager.cancelScan()
+    } else if manager.isActive {
       manager.cancelAll()
     } else {
       manager.dismissSummary()
