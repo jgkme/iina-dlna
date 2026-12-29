@@ -18,6 +18,9 @@ class UPnPManager {
   private var discoverySocketFD: Int32 = -1
   private var discoverySource: DispatchSourceRead?
   private var discoveryTimer: Timer?
+  private var discoveryStopWork: DispatchWorkItem?
+  /// Description URLs being fetched, so repeated SSDP replies do not trigger duplicate requests.
+  private var pendingDescriptions = Set<URL>()
   private var isActivelySearching = false
   private let discoveryQueue = DispatchQueue(label: "com.iina.upnp.discovery")
   private let subsystem = Logger.makeSubsystem("upnp")
@@ -51,9 +54,11 @@ class UPnPManager {
     }
     
     // Stop discovery after 15 seconds
-    DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+    let stopWork = DispatchWorkItem { [weak self] in
       self?.stopActiveSearch()
     }
+    discoveryStopWork = stopWork
+    DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: stopWork)
   }
   
   /// Stop device discovery
@@ -64,16 +69,15 @@ class UPnPManager {
     discoveryTimer?.invalidate()
     discoveryTimer = nil
     
+    // The cancel handler closes the socket once no read is in flight.
     discoverySource?.cancel()
     discoverySource = nil
-    
-    if discoverySocketFD >= 0 {
-      close(discoverySocketFD)
-      discoverySocketFD = -1
-    }
+    discoverySocketFD = -1
   }
   
   private func stopActiveSearch() {
+    discoveryStopWork?.cancel()
+    discoveryStopWork = nil
     isActivelySearching = false
     discoveryTimer?.invalidate()
     discoveryTimer = nil
@@ -159,7 +163,7 @@ class UPnPManager {
       }
     }
     source.setCancelHandler {
-      // The fd is closed in stopDiscovery()
+      close(fd)
     }
     discoverySource = source
     source.resume()
@@ -285,7 +289,11 @@ class UPnPManager {
   
   /// Fetch full device description XML
   private func fetchDeviceDescription(device: UPnPDevice) {
-    guard let url = URL(string: device.location.absoluteString) else { return }
+    guard let url = URL(string: device.location.absoluteString), isHTTPURL(url) else { return }
+    devicesLock.lock()
+    let alreadyKnown = devices[device.id] != nil || !pendingDescriptions.insert(url).inserted
+    devicesLock.unlock()
+    guard !alreadyKnown else { return }
     
     var request = URLRequest(url: url)
     request.httpMethod = "GET"
@@ -294,6 +302,11 @@ class UPnPManager {
     
     URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
       guard let self = self else { return }
+      defer {
+        self.devicesLock.lock()
+        self.pendingDescriptions.remove(url)
+        self.devicesLock.unlock()
+      }
       
       if let error = error {
         Logger.log("Failed to fetch device description: \(error)", level: .error, subsystem: self.subsystem)
@@ -316,6 +329,11 @@ class UPnPManager {
         }
         
         DispatchQueue.main.async {
+          // Keep the address of a server the user added manually.
+          if let existing = self.getDevice(id: fullDevice.id),
+             UPnPPreferences.remoteServerURLs().contains(existing.location.absoluteString) {
+            return
+          }
           self.upsertDevice(fullDevice)
           self.onDeviceDiscovered?(fullDevice)
           Logger.log("Discovered device: \(fullDevice.friendlyName)", subsystem: self.subsystem)
@@ -474,7 +492,8 @@ class UPnPManager {
       if let total = page.totalMatches, startIndex >= total {
         break
       }
-      if returned < pageSize {
+      // Some servers cap the page size, so trust TotalMatches when it is given.
+      if page.totalMatches == nil && returned < pageSize {
         break
       }
     }
@@ -514,7 +533,8 @@ class UPnPManager {
       if let total = page.totalMatches, startIndex >= total {
         break
       }
-      if returned < pageSize {
+      // Some servers cap the page size, so trust TotalMatches when it is given.
+      if page.totalMatches == nil && returned < pageSize {
         break
       }
     }
@@ -530,7 +550,7 @@ class UPnPManager {
                 s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
       <s:Body>
         <u:Browse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1">
-          <ObjectID>\(objectID)</ObjectID>
+          <ObjectID>\(xmlEscaped(objectID))</ObjectID>
           <BrowseFlag>BrowseDirectChildren</BrowseFlag>
           <Filter>*</Filter>
           <StartingIndex>\(startingIndex)</StartingIndex>
@@ -556,26 +576,17 @@ class UPnPManager {
       throw UPnPError.browseFailed("HTTP error: \((response as? HTTPURLResponse)?.statusCode ?? 0)")
     }
     
-    guard let xmlString = String(data: data, encoding: .utf8) else {
-      throw UPnPError.invalidResponse
-    }
-    
-    let didlXML = extractDIDLLiteXML(fromSOAPResponse: xmlString)
+    let soap = try parseSOAPResponse(data)
+    let didlXML = soap.result
     
     // Debug: log a snippet of the DIDL-Lite payload we are actually parsing.
     let snippet = didlXML.prefix(800)
     Logger.log("DIDL-Lite payload for objectID=\(objectID), start=\(startingIndex):\n\(snippet)", subsystem: subsystem)
     
-    // Parse DIDL-Lite XML response
-    let items = try parseDIDLLite(xml: didlXML, baseURL: service.controlURL)
-    
-    let numberReturned = extractIntTagValue(for: "NumberReturned", in: xmlString)
-    let totalMatches = extractIntTagValue(for: "TotalMatches", in: xmlString)
-    
     return BrowsePageResult(
-      items: items,
-      numberReturned: numberReturned,
-      totalMatches: totalMatches
+      items: try parseDIDLLite(xml: didlXML, baseURL: service.controlURL),
+      numberReturned: soap.numberReturned,
+      totalMatches: soap.totalMatches
     )
   }
   
@@ -586,7 +597,7 @@ class UPnPManager {
                 s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
       <s:Body>
         <u:Search xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1">
-          <ContainerID>\(objectID)</ContainerID>
+          <ContainerID>\(xmlEscaped(objectID))</ContainerID>
           <SearchCriteria>\(xmlEscaped(searchCriteria))</SearchCriteria>
           <Filter>*</Filter>
           <StartingIndex>\(startingIndex)</StartingIndex>
@@ -611,20 +622,17 @@ class UPnPManager {
       throw UPnPError.browseFailed("HTTP error: \((response as? HTTPURLResponse)?.statusCode ?? 0)")
     }
     
-    guard let xmlString = String(data: data, encoding: .utf8) else {
-      throw UPnPError.invalidResponse
-    }
-    
-    let didlXML = extractDIDLLiteXML(fromSOAPResponse: xmlString)
-    let items = try parseDIDLLite(xml: didlXML, baseURL: service.controlURL)
-    let numberReturned = extractIntTagValue(for: "NumberReturned", in: xmlString)
-    let totalMatches = extractIntTagValue(for: "TotalMatches", in: xmlString)
-    
-    return BrowsePageResult(items: items, numberReturned: numberReturned, totalMatches: totalMatches)
+    let soap = try parseSOAPResponse(data)
+    return BrowsePageResult(
+      items: try parseDIDLLite(xml: soap.result, baseURL: service.controlURL),
+      numberReturned: soap.numberReturned,
+      totalMatches: soap.totalMatches
+    )
   }
   
   /// Parse DIDL-Lite XML to extract items
   private func parseDIDLLite(xml: String, baseURL: URL) throws -> [UPnPItem] {
+    if xml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return [] }
     guard let data = xml.data(using: .utf8) else {
       throw UPnPError.invalidResponse
     }
@@ -641,26 +649,15 @@ class UPnPManager {
     }
   }
   
-  private func extractDIDLLiteXML(fromSOAPResponse xml: String) -> String {
-    if let resultRange = xml.range(of: "<Result>([\\s\\S]*?)</Result>", options: .regularExpression) {
-      let resultTag = String(xml[resultRange])
-      let escaped = resultTag
-        .replacingOccurrences(of: "<Result>", with: "")
-        .replacingOccurrences(of: "</Result>", with: "")
-      return escaped.unescapedXML
+  private func parseSOAPResponse(_ data: Data) throws -> SOAPResponseXMLParserDelegate {
+    let delegate = SOAPResponseXMLParserDelegate()
+    let parser = XMLParser(data: data)
+    parser.delegate = delegate
+    guard parser.parse(), delegate.foundResult else {
+      Logger.log("Failed to parse SOAP response: \(parser.parserError?.localizedDescription ?? "missing Result")", level: .error, subsystem: subsystem)
+      throw UPnPError.invalidResponse
     }
-    return xml
-  }
-  
-  private func extractIntTagValue(for tag: String, in xml: String) -> Int? {
-    guard let range = xml.range(of: "<\(tag)>(.*?)</\(tag)>", options: .regularExpression) else {
-      return nil
-    }
-    let match = String(xml[range])
-      .replacingOccurrences(of: "<\(tag)>", with: "")
-      .replacingOccurrences(of: "</\(tag)>", with: "")
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-    return Int(match)
+    return delegate
   }
   
   private func xmlEscaped(_ raw: String) -> String {
@@ -684,11 +681,16 @@ class UPnPManager {
   }
 }
 
+private func isHTTPURL(_ url: URL) -> Bool {
+  guard let scheme = url.scheme?.lowercased() else { return false }
+  return scheme == "http" || scheme == "https"
+}
+
 /// MiniDLNA and other servers put their LAN address in `<res>` even when the client connected through another address, such as Tailscale.
 /// Keep the media path, and play it through the host that answered the browse request.
 private func mediaURL(from raw: String, reachedThrough baseURL: URL) -> URL? {
   let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-  guard let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL else { return nil }
+  guard let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL, isHTTPURL(resolved) else { return nil }
   guard URL(string: trimmed)?.host != nil else { return resolved }
   guard var components = URLComponents(url: resolved, resolvingAgainstBaseURL: false),
         let endpoint = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
@@ -708,13 +710,40 @@ private extension String {
     let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
     return trimmed.isEmpty ? nil : trimmed
   }
-  
-  var unescapedXML: String {
-    replacingOccurrences(of: "&lt;", with: "<")
-      .replacingOccurrences(of: "&gt;", with: ">")
-      .replacingOccurrences(of: "&quot;", with: "\"")
-      .replacingOccurrences(of: "&apos;", with: "'")
-      .replacingOccurrences(of: "&amp;", with: "&")
+}
+
+private final class SOAPResponseXMLParserDelegate: NSObject, XMLParserDelegate {
+  var result = ""
+  var foundResult = false
+  var numberReturned: Int?
+  var totalMatches: Int?
+  private var currentValue = ""
+
+  func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+    currentValue = ""
+  }
+
+  func parser(_ parser: XMLParser, foundCharacters string: String) {
+    currentValue += string
+  }
+
+  func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+    currentValue += String(decoding: CDATABlock, as: UTF8.self)
+  }
+
+  func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+    switch elementName {
+    case "Result":
+      result = currentValue
+      foundResult = true
+    case "NumberReturned":
+      numberReturned = currentValue.nonEmpty.flatMap { Int($0) }
+    case "TotalMatches":
+      // A total of 0 alongside returned items means the server does not know the total.
+      totalMatches = currentValue.nonEmpty.flatMap { Int($0) }.flatMap { $0 > 0 ? $0 : nil }
+    default:
+      break
+    }
   }
 }
 
@@ -792,7 +821,7 @@ private final class DeviceDescriptionXMLParserDelegate: NSObject, XMLParserDeleg
     if elementName == "service" {
       defer { inService = false }
       guard let serviceType, let serviceId, let controlURLString else { return }
-      guard let controlURL = URL(string: controlURLString, relativeTo: baseURL)?.absoluteURL else { return }
+      guard let controlURL = mediaURL(from: controlURLString, reachedThrough: baseURL) else { return }
       
       let eventSubURL = eventSubURLString.flatMap {
         URL(string: $0, relativeTo: baseURL)?.absoluteURL
@@ -899,6 +928,10 @@ private final class DIDLLiteXMLParserDelegate: NSObject, XMLParserDelegate {
   
   func parser(_ parser: XMLParser, foundCharacters string: String) {
     currentValue += string
+  }
+
+  func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+    currentValue += String(decoding: CDATABlock, as: UTF8.self)
   }
   
   func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {

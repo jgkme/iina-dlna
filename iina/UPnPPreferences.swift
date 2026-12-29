@@ -58,6 +58,8 @@ enum UPnPPreferences {
   /// Register defaults so missing keys (e.g. bools that default to `true`) resolve correctly.
   static func registerDefaults() {
     ud.register(defaults: defaults)
+    // A session left over from the previous launch must not take over normal playback.
+    ud.removeObject(forKey: Key.playbackContext)
   }
 
   // MARK: - Accessors

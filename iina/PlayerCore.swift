@@ -541,6 +541,7 @@ class PlayerCore: NSObject {
   ///   - isNetwork: Whether the media must be streamed over the network.
   private func openMainWindow(path: String, url: URL, isNetwork: Bool) {
     log("Opening \(path) in main window")
+    endUPnPSessionIfUnrelated(to: url)
     info.currentURL = url
     info.mpvMd5 = Utility.mpvWatchLaterMd5(url, ignorePathInWatchLaterConfig)
     info.isNetworkResource = isNetwork
@@ -1673,9 +1674,24 @@ class PlayerCore: NSObject {
       mpv.command(nextMedia ? .playlistNext : .playlistPrev, checkError: false)
     }
   }
-  
-  /// Load UPnP playback context from preferences (if any).
-  /// We no longer require the URL to match exactly; if a context exists, we treat the current file as part of that UPnP session.
+
+  /// Whether this player still carries UPnP-only mpv options.
+  var hasUPnPPlaybackOptions = false
+
+  /// Opening anything other than the current UPnP item ends the UPnP session.
+  private func endUPnPSessionIfUnrelated(to url: URL) {
+    if let context = loadUPnPPlaybackContext() {
+      if context.currentItemURL == url.absoluteString { return }
+      AppDelegate.shared.upnpBrowserWindow.endPlaybackSession()
+    }
+    if hasUPnPPlaybackOptions {
+      hasUPnPPlaybackOptions = false
+      mpv.setString(MPVOption.Miscellaneous.forceMediaTitle, "")
+      mpv.setFlag(MPVOption.WatchLater.resumePlayback, Preference.bool(for: .resumeLastPosition))
+    }
+  }
+
+  /// The active UPnP playback session, if any.
   func loadUPnPPlaybackContext() -> UPnPBrowserWindowController.UPnPPlaybackContext? {
     guard let data = UPnPPreferences.data(forKey: UPnPPreferences.Key.playbackContext),
           let context = try? JSONDecoder().decode(UPnPBrowserWindowController.UPnPPlaybackContext.self, from: data) else {
@@ -2316,17 +2332,13 @@ class PlayerCore: NSObject {
     } else {
       info.shouldAutoLoadFiles = false
     }
-    // Post notification for file ended (natural or via internal stop command).
-    // Some UPnP servers / mpv report natural EOF as a stop, so we do not rely on `dueToStopCommand` here.
-    log("Posting .iinaFileEnded notification (dueToStopCommand=\(dueToStopCommand))", level: .debug)
-    postNotification(.iinaFileEnded)
-
     // If we're in a UPnP session and auto-play-next is enabled, always try to advance.
     // But don't auto-play if the player is stopping (user closed window) or shutting down.
     // Note: When a video naturally ends, the state might be .idle, but we should still auto-play
     // unless it's explicitly stopping (user action) or shutting down.
     if UPnPPreferences.bool(forKey: UPnPPreferences.Key.autoPlayNext),
        loadUPnPPlaybackContext() != nil,
+       !receivedEndFileWhileLoading,
        info.state != .stopping,
        info.state != .shuttingDown,
        info.state != .shutDown {
@@ -2437,7 +2449,7 @@ class PlayerCore: NSObject {
         (info.state == .stopping && (currentWindow?.isVisible ?? false)) {  // user sent stop command
       // UPnP auto-next briefly reaches idle between items. Closing the player window here
       // causes the next network stream to play audio with no visible UI.
-      let upnpAdvancing = AppDelegate.shared.upnpBrowserWindow.isAutoPlayingNext
+      let upnpAdvancing = loadUPnPPlaybackContext() != nil && AppDelegate.shared.upnpBrowserWindow.isAutoPlayingNext
       if !upnpAdvancing {
         DispatchQueue.main.async {
           self.currentController.close()

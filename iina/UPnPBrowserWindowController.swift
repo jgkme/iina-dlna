@@ -50,6 +50,13 @@ class UPnPBrowserWindowController: NSWindowController {
   /// Flag to prevent re-entrant auto-play calls (cascade prevention).
   /// Also used by PlayerCore so EOF idle handling does not close the player window mid-transition.
   private(set) var isAutoPlayingNext = false
+  private var transitionResetWork: DispatchWorkItem?
+  private weak var sessionPlayer: PlayerCore?
+  private var playbackPlayer: PlayerCore { sessionPlayer ?? PlayerCore.lastActive }
+  /// Whether a UPnP session ended without the browser being restored yet.
+  private var shouldRestoreAfterPlayback = false
+  private var discoveryGeneration = 0
+  private var searchGeneration = 0
   
   private let subsystem = Logger.makeSubsystem("upnp-browser")
   
@@ -125,6 +132,14 @@ class UPnPBrowserWindowController: NSWindowController {
     currentPlaybackContext = nil
     UPnPPreferences.set(Data(), forKey: UPnPPreferences.Key.playbackContext)
     Logger.log("Cleared UPnP playback context", subsystem: subsystem)
+  }
+
+  /// End the UPnP session because the user opened other media.
+  func endPlaybackSession() {
+    transitionResetWork?.cancel()
+    shouldRestoreAfterPlayback = false
+    stopAutoPlay()
+    clearPlaybackContext()
   }
 
   /// Always bring the player UI on screen for UPnP playback.
@@ -244,7 +259,8 @@ class UPnPBrowserWindowController: NSWindowController {
     favoritesScrollView.autohidesScrollers = true
     favoritesScrollView.borderType = .noBorder
     
-    let favoritesTable = NSTableView()
+    let favoritesTable = UPnPFavoritesTableView()
+    favoritesTable.onDelete = { [weak self] row in self?.removeFavorite(atRow: row) }
     favoritesTable.headerView = nil
     let favoritesColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("FavoriteName"))
     favoritesColumn.title = NSLocalizedString("upnp.browser.favorites", comment: "Favorites")
@@ -295,8 +311,8 @@ class UPnPBrowserWindowController: NSWindowController {
     let titleColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Title"))
     titleColumn.title = NSLocalizedString("upnp.browser.column.title", comment: "Title")
     titleColumn.sortDescriptorPrototype = NSSortDescriptor(key: "title", ascending: true)
-    titleColumn.width = 500
-    titleColumn.minWidth = 200
+    titleColumn.width = 300
+    titleColumn.minWidth = 150
     titleColumn.isHidden = false
     contentOutline.addTableColumn(titleColumn)
     
@@ -304,8 +320,8 @@ class UPnPBrowserWindowController: NSWindowController {
     let durationColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Duration"))
     durationColumn.title = NSLocalizedString("upnp.browser.column.duration", comment: "Duration")
     durationColumn.sortDescriptorPrototype = NSSortDescriptor(key: "duration", ascending: true)
-    durationColumn.width = 120
-    durationColumn.minWidth = 80
+    durationColumn.width = 80
+    durationColumn.minWidth = 60
     durationColumn.isHidden = UPnPPreferences.bool(forKey: UPnPPreferences.Key.columnDurationHidden)
     contentOutline.addTableColumn(durationColumn)
     
@@ -352,6 +368,7 @@ class UPnPBrowserWindowController: NSWindowController {
     contentOutline.addTableColumn(typeColumn)
     
     contentOutline.outlineTableColumn = titleColumn
+    contentOutline.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
     
     contentScrollView.documentView = contentOutline
     contentScrollView.translatesAutoresizingMaskIntoConstraints = false
@@ -392,7 +409,7 @@ class UPnPBrowserWindowController: NSWindowController {
     bottomPanel.addSubview(searchField)
     
     // Create refresh button with menu for options
-    let refreshButton = NSButton(title: "Refresh", target: self, action: #selector(refreshCurrentFolder))
+    let refreshButton = NSButton(title: upnpString("upnp.browser.refresh", "Refresh"), target: self, action: #selector(refreshCurrentFolder))
     refreshButton.bezelStyle = .rounded
     refreshButton.translatesAutoresizingMaskIntoConstraints = false
     refreshButton.imagePosition = .imageLeading
@@ -574,8 +591,9 @@ class UPnPBrowserWindowController: NSWindowController {
     guard !isLoading else { return }
     
     isLoading = true
+    discoveryGeneration += 1
+    let generation = discoveryGeneration
     statusLabel?.stringValue = NSLocalizedString("upnp.browser.status.discovering", comment: "Discovering devices...")
-    refreshButton?.isEnabled = false
     
     UPnPManager.shared.onDeviceDiscovered = { [weak self] device in
       DispatchQueue.main.async {
@@ -591,12 +609,12 @@ class UPnPBrowserWindowController: NSWindowController {
     UPnPManager.shared.startDiscovery()
     reconnectRemoteServers()
     
-    // Re-enable refresh after discovery completes
     DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
-      self?.isLoading = false
-      self?.refreshButton?.isEnabled = true
-      let deviceCount = self?.devices.count ?? 0
-      self?.statusLabel?.stringValue = String(format: NSLocalizedString("upnp.browser.status.found", comment: "Found %d devices"), deviceCount)
+      guard let self, self.discoveryGeneration == generation else { return }
+      self.isLoading = false
+      // Leave the folder status alone if the user is already browsing.
+      guard self.selectedDevice == nil else { return }
+      self.statusLabel?.stringValue = String(format: NSLocalizedString("upnp.browser.status.found", comment: "Found %d devices"), self.devices.count)
     }
   }
   
@@ -617,6 +635,7 @@ class UPnPBrowserWindowController: NSWindowController {
     updatePathUI()
     
     UPnPManager.shared.clearDevices()
+    isLoading = false
     startDiscovery()
     // Restart auto-refresh after device refresh
     startAutoRefreshIfNeeded()
@@ -662,7 +681,7 @@ class UPnPBrowserWindowController: NSWindowController {
     alert.addButton(withTitle: NSLocalizedString("general.cancel", comment: "Cancel"))
 
     let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 24))
-    field.placeholderString = "http://100.95.80.81:8200/rootDesc.xml"
+    field.placeholderString = "http://192.168.1.10:8200/rootDesc.xml"
     field.stringValue = UPnPPreferences.remoteServerURLs().last ?? ""
     alert.accessoryView = field
     alert.window.initialFirstResponder = field
@@ -756,7 +775,10 @@ class UPnPBrowserWindowController: NSWindowController {
   }
 
   private func deviceDiscovered(_ device: UPnPDevice) {
-    if !devices.contains(where: { $0.id == device.id }) {
+    if let index = devices.firstIndex(where: { $0.id == device.id }) {
+      devices[index] = device
+      if selectedDevice?.id == device.id { selectedDevice = device }
+    } else {
       devices.append(device)
       deviceTableView?.reloadData()
       Logger.log("Device discovered: \(device.friendlyName)", subsystem: subsystem)
@@ -778,6 +800,8 @@ class UPnPBrowserWindowController: NSWindowController {
     containerParentByID.removeAll()
     isShowingSearchResults = false
     contentOutlineView?.reloadData()
+    playButton?.isEnabled = false
+    downloadButton?.isEnabled = false
     statusLabel?.stringValue = NSLocalizedString("upnp.browser.status.device_not_found", comment: "Device not found")
     updatePathUI()
   }
@@ -815,6 +839,7 @@ class UPnPBrowserWindowController: NSWindowController {
       do {
         let items = try await UPnPManager.shared.browseContent(device: device, objectID: "0")
         await MainActor.run {
+          guard self.selectedDevice?.id == device.id else { return }
           self.contentCache["0"] = self.sortedItems(items)
           self.rememberParents(for: items, parentID: "0")
           self.contentOutlineView?.reloadData()
@@ -829,27 +854,6 @@ class UPnPBrowserWindowController: NSWindowController {
         }
       }
     }
-  }
-  
-  /// Recursively load all items from a container and its subfolders
-  private func loadAllItemsRecursively(device: UPnPDevice, containerID: String, maxDepth: Int, currentDepth: Int = 0) async throws -> [UPnPItem] {
-    guard currentDepth < maxDepth else { return [] }
-    
-    var allItems: [UPnPItem] = []
-    let items = try await UPnPManager.shared.browseContent(device: device, objectID: containerID)
-    
-    for item in items {
-      if item.isContainer {
-        // Recursively load subfolder contents
-        let subItems = try await loadAllItemsRecursively(device: device, containerID: item.id, maxDepth: maxDepth, currentDepth: currentDepth + 1)
-        allItems.append(contentsOf: subItems)
-      } else {
-        // Add file directly
-        allItems.append(item)
-      }
-    }
-    
-    return allItems
   }
   
   /// Browse a container's contents.
@@ -907,6 +911,7 @@ class UPnPBrowserWindowController: NSWindowController {
         await MainActor.run {
           Logger.log("Loaded \(items.count) items from container '\(container.title)' (ID: \(container.id))", subsystem: subsystem)
           
+          guard self.selectedDevice?.id == device.id else { return }
           // Store items in cache
           self.contentCache[container.id] = self.sortedItems(items)
           self.rememberParents(for: items, parentID: container.id)
@@ -1100,7 +1105,9 @@ class UPnPBrowserWindowController: NSWindowController {
   
   @objc private func searchFieldChanged(_ sender: NSSearchField) {
     let query = sender.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    searchGeneration += 1
     if query.isEmpty {
+      guard isShowingSearchResults else { return }
       isShowingSearchResults = false
       refreshCurrentFolder()
       return
@@ -1111,15 +1118,22 @@ class UPnPBrowserWindowController: NSWindowController {
   private func performSearch(query: String) {
     guard let device = selectedDevice else { return }
     let containerID = currentContainerID
+    let generation = searchGeneration
+    isShowingSearchResults = true
+    stopAutoRefresh()
     statusLabel?.stringValue = NSLocalizedString("upnp.browser.status.searching", comment: "Searching...")
     
     Task {
       do {
-        let escaped = query.replacingOccurrences(of: "\"", with: "\\\"")
+        // Wait for a pause in typing.
+        try await Task.sleep(nanoseconds: 300_000_000)
+        guard await MainActor.run(body: { self.searchGeneration == generation }) else { return }
+        let escaped = query.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let criteria = "dc:title contains \"\(escaped)\""
         let items = try await UPnPManager.shared.searchContent(device: device, objectID: containerID, searchCriteria: criteria)
         await MainActor.run {
-          self.isShowingSearchResults = true
+          guard self.searchGeneration == generation, self.isShowingSearchResults,
+                self.currentContainerID == containerID, self.selectedDevice?.id == device.id else { return }
           self.contentCache[containerID] = self.sortedItems(items)
           self.rememberParents(for: items, parentID: containerID)
           self.contentOutlineView?.reloadData()
@@ -1127,6 +1141,7 @@ class UPnPBrowserWindowController: NSWindowController {
         }
       } catch {
         await MainActor.run {
+          guard self.searchGeneration == generation else { return }
           self.statusLabel?.stringValue = NSLocalizedString("upnp.browser.status.error", comment: "Error: ") + error.localizedDescription
         }
       }
@@ -1141,6 +1156,7 @@ class UPnPBrowserWindowController: NSWindowController {
     // Disable resume-playback BEFORE loadfile so mpv won't read any watch-later file.
     // This prevents stale speed, volume, and position from being restored.
     // (Will be re-enabled in handleFileLoaded after the file starts playing.)
+    player.hasUPnPPlaybackOptions = true
     player.mpv.setFlag(MPVOption.WatchLater.resumePlayback, false)
     Logger.log("Disabled resume-playback for UPnP file load", subsystem: subsystem)
     
@@ -1193,13 +1209,19 @@ class UPnPBrowserWindowController: NSWindowController {
     
     // Get all playable items from the parent container
     var playableItems: [UPnPItem] = []
-    if let containerItems = contentCache[parentContainerID] {
+    if isShowingSearchResults, let results = contentCache[currentContainerID], results.contains(where: { $0.id == item.id }) {
+      playableItems = results.filter { $0.isPlayable }
+    } else if let containerItems = contentCache[parentContainerID] {
       playableItems = containerItems.filter { $0.isPlayable }
     } else if let rootItems = contentCache["0"] {
       // Fallback: if parent container not found, try root
       playableItems = rootItems.filter { $0.isPlayable && $0.parentID == item.parentID }
     }
     
+    if !playableItems.contains(where: { $0.id == item.id }) {
+      playableItems.append(item)
+    }
+
     // Sort by title using natural (numeric-aware) sorting for intelligent continuation
     // This ensures "episode 1" < "episode 2" < "episode 12" (not "episode 12" < "episode 2")
     playableItems.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
@@ -1217,6 +1239,7 @@ class UPnPBrowserWindowController: NSWindowController {
       allItems: playbackItems
     )
     savePlaybackContext()
+    shouldRestoreAfterPlayback = true
     Logger.log("Saved UPnP playback context: deviceID=\(device.id), itemID=\(item.id), itemTitle='\(item.title)', URL=\(url.absoluteString), totalItems=\(playbackItems.count)", subsystem: subsystem)
     
     // Verify the context was saved correctly
@@ -1236,20 +1259,34 @@ class UPnPBrowserWindowController: NSWindowController {
     
     // Open in player - prepare player for UPnP playback (reset speed, clear watch-later, set title)
     let player = PlayerCore.activeOrNewForMenuAction(isAlternative: false)
-    preparePlayerForUPnPPlayback(player, url: url, title: item.title)
-    
-    player.openURL(url)
-    
-    // Start monitoring for auto-play-next
+    sessionPlayer = player
+    startPlayback(on: player, url: url, title: item.title)
+  }
+
+  /// Load an item, guarding the transition so the stop of the previous item is not treated as the end of the session.
+  private func startPlayback(on player: PlayerCore, url: URL, title: String) {
+    isAutoPlayingNext = true
+    preparePlayerForUPnPPlayback(player, url: url, title: title)
+    player.openURL(url, shouldAutoLoad: false)
     startAutoPlayMonitor()
     ensurePlayerWindowVisible(player)
-    
-    // Also set window title after opening as backup
+
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-      if let mainWindow = player.mainWindow {
-        mainWindow.window?.title = item.title
+      player.mainWindow?.window?.title = title
+    }
+
+    transitionResetWork?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.isAutoPlayingNext = false
+      Logger.log("Reset isAutoPlayingNext flag", subsystem: self.subsystem)
+      // Safety net: if audio started but UI never appeared, show it again.
+      if self.currentPlaybackContext != nil, player.info.state.active {
+        self.ensurePlayerWindowVisible(player)
       }
     }
+    transitionResetWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
   }
   
   
@@ -1262,7 +1299,7 @@ class UPnPBrowserWindowController: NSWindowController {
   
   /// Load playback context from preferences
   private func loadPlaybackContext() -> UPnPPlaybackContext? {
-    guard let data = UPnPPreferences.data(forKey: UPnPPreferences.Key.playbackContext) else {
+    guard let data = UPnPPreferences.data(forKey: UPnPPreferences.Key.playbackContext), !data.isEmpty else {
       Logger.log("No UPnP playback context data in preferences", subsystem: subsystem)
       return nil
     }
@@ -1272,27 +1309,6 @@ class UPnPBrowserWindowController: NSWindowController {
     }
     Logger.log("Loaded UPnP playback context: deviceID=\(context.deviceID), itemID=\(context.currentItemID), URL=\(context.currentItemURL), totalItems=\(context.allItems.count)", subsystem: subsystem)
     return context
-  }
-  
-  /// Handle file ended - auto-play next
-  @objc private func handleFileEnded(_ notification: Notification) {
-    Logger.log("handleFileEnded called, autoPlayNext: \(UPnPPreferences.bool(forKey: UPnPPreferences.Key.autoPlayNext)), isAutoPlayingNext: \(isAutoPlayingNext)", subsystem: subsystem)
-    
-    // Prevent re-entrancy - if we're already auto-playing, ignore this notification
-    guard !isAutoPlayingNext else {
-      Logger.log("Ignoring fileEnded notification - already auto-playing next", subsystem: subsystem)
-      return
-    }
-    
-    guard UPnPPreferences.bool(forKey: UPnPPreferences.Key.autoPlayNext) else {
-      Logger.log("Auto-play next is disabled", subsystem: subsystem)
-      return
-    }
-    
-    // Delegate to playNextUPnPItem which has the re-entrancy guard
-    // Note: PlayerCore.fileEnded() also calls playNextUPnPItem() directly,
-    // so this notification handler is a backup/alternative path
-    playNextUPnPItem()
   }
   
   /// Start or restart timer to monitor playback and trigger auto-play-next when near EOF.
@@ -1311,10 +1327,8 @@ class UPnPBrowserWindowController: NSWindowController {
       return
     }
     
-    let player = PlayerCore.lastActive
-    if player.info.state == .stopping || player.info.state == .shuttingDown || player.info.state == .shutDown {
-      return
-    }
+    let player = playbackPlayer
+    guard !isAutoPlayingNext, player.info.state.loaded else { return }
     
     // Check if EOF is reached (more reliable than position calculation)
     let eofReached = player.mpv.getFlag(MPVProperty.eofReached)
@@ -1359,7 +1373,12 @@ class UPnPBrowserWindowController: NSWindowController {
     // Check if player is stopping - don't auto-play if user closed the window
     // Note: We don't check for .idle here because when a video naturally ends, the state
     // might be .idle, but we should still auto-play. Only block if explicitly stopping.
-    let player = PlayerCore.lastActive
+    let player = playbackPlayer
+    // A transition in progress briefly stops the player while it swaps items.
+    guard !isAutoPlayingNext else {
+      Logger.log("Ignoring playNextUPnPItem - already auto-playing next", subsystem: subsystem)
+      return
+    }
     if player.info.state == .stopping || player.info.state == .shuttingDown || player.info.state == .shutDown {
       Logger.log("Ignoring playNextUPnPItem - player is stopping/shutting down (state: \(player.info.state))", subsystem: subsystem)
       stopAutoPlay()
@@ -1373,12 +1392,6 @@ class UPnPBrowserWindowController: NSWindowController {
       Logger.log("Ignoring playNextUPnPItem - player window is closed and idle", subsystem: subsystem)
       stopAutoPlay()
       clearPlaybackContext()
-      return
-    }
-    
-    // Prevent re-entrancy - if we're already auto-playing, ignore this call
-    guard !isAutoPlayingNext else {
-      Logger.log("Ignoring playNextUPnPItem - already auto-playing next", subsystem: subsystem)
       return
     }
     
@@ -1413,47 +1426,20 @@ class UPnPBrowserWindowController: NSWindowController {
       return
     }
     
-    Logger.log("Playing next UPnP item via button: \(nextItem.title)", subsystem: subsystem)
-    
-    // Set flag to prevent re-entrancy / window-close during transition
-    isAutoPlayingNext = true
-    
-    // Update context
+    switchPlayback(on: player, context: context, to: nextItem, url: nextURL)
+  }
+
+  private func switchPlayback(on player: PlayerCore, context: UPnPPlaybackContext, to item: UPnPPlaybackItem, url: URL) {
+    Logger.log("Switching to UPnP item: \(item.title)", subsystem: subsystem)
     currentPlaybackContext = UPnPPlaybackContext(
       deviceID: context.deviceID,
       containerID: context.containerID,
-      currentItemID: nextItem.id,
-      currentItemURL: nextItem.url,
+      currentItemID: item.id,
+      currentItemURL: item.url,
       allItems: context.allItems
     )
     savePlaybackContext()
-    
-    // Prepare player for UPnP playback (reset speed, clear watch-later, set title)
-    preparePlayerForUPnPPlayback(player, url: nextURL, title: nextItem.title)
-    
-    player.openURL(nextURL)
-    ensurePlayerWindowVisible(player)
-    
-    // Restart monitoring for auto-play-next on the new item
-    startAutoPlayMonitor()
-    
-    // Set window title
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-      guard let self = self else { return }
-      if let mainWindow = player.mainWindow {
-        mainWindow.window?.title = nextItem.title
-      }
-    }
-    
-    // Reset flag after a delay to allow file to start loading
-    // This prevents cascading when openURL triggers fileEnded
-    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-      guard let self = self else { return }
-      self.isAutoPlayingNext = false
-      Logger.log("Reset isAutoPlayingNext flag", subsystem: self.subsystem)
-      // Safety net: if audio started but UI never appeared, show it again.
-      self.ensurePlayerWindowVisible(player)
-    }
+    startPlayback(on: player, url: url, title: item.title)
   }
   
   /// Play previous UPnP item (called from previous button or menu)
@@ -1476,37 +1462,14 @@ class UPnPBrowserWindowController: NSWindowController {
     let previousItem = context.allItems[currentIndex - 1]
     guard let previousURL = URL(string: previousItem.url) else { return }
     
-    Logger.log("Playing previous UPnP item via button: \(previousItem.title)", subsystem: subsystem)
-    
-    // Update context
-    currentPlaybackContext = UPnPPlaybackContext(
-      deviceID: context.deviceID,
-      containerID: context.containerID,
-      currentItemID: previousItem.id,
-      currentItemURL: previousItem.url,
-      allItems: context.allItems
-    )
-    savePlaybackContext()
-    
-    // Prepare player for UPnP playback (reset speed, clear watch-later, set title)
-    let player = PlayerCore.lastActive
-    preparePlayerForUPnPPlayback(player, url: previousURL, title: previousItem.title)
-    player.openURL(previousURL)
-    ensurePlayerWindowVisible(player)
-    
-    // Restart monitoring for auto-play-next on the new item
-    startAutoPlayMonitor()
-    
-    // Set window title
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-      if let mainWindow = player.mainWindow {
-        mainWindow.window?.title = previousItem.title
-      }
-    }
+    guard !isAutoPlayingNext else { return }
+    switchPlayback(on: playbackPlayer, context: context, to: previousItem, url: previousURL)
   }
   
   /// Handle player stopped - stop auto-play and reopen browser if configured
   @objc private func handlePlayerStopped(_ notification: Notification) {
+    guard shouldRestoreAfterPlayback else { return }
+    if let player = notification.object as? PlayerCore, let sessionPlayer, player !== sessionPlayer { return }
     Logger.log("Player stopped notification received, isAutoPlayingNext: \(isAutoPlayingNext)", subsystem: subsystem)
     
     // During auto-next transition mpv can briefly enter stopped/idle before the next item starts.
@@ -1523,7 +1486,7 @@ class UPnPBrowserWindowController: NSWindowController {
           return
         }
         Logger.log("Handling player stopped after deferred check (state: \(state))", subsystem: self.subsystem)
-        self.isAutoPlayingNext = false
+        self.transitionResetWork?.cancel()
         self.stopAutoPlay()
         self.clearPlaybackContext()
         self.reopenBrowserIfNeeded()
@@ -1538,6 +1501,7 @@ class UPnPBrowserWindowController: NSWindowController {
   }
   
   private func reopenBrowserIfNeeded() {
+    shouldRestoreAfterPlayback = false
     // Handle browser behavior when video closes
     let behavior = UPnPPreferences.integer(forKey: UPnPPreferences.Key.browserBehavior)
     Logger.log("Browser behavior setting: \(behavior) (0=close, 1=keep open, 2=reopen)", subsystem: subsystem)
@@ -1556,6 +1520,7 @@ class UPnPBrowserWindowController: NSWindowController {
   
   /// Handle file loaded - reset UPnP playback state and restart auto-play monitor
   @objc private func handleFileLoaded(_ notification: Notification) {
+    if let player = notification.object as? PlayerCore, let sessionPlayer, player !== sessionPlayer { return }
     // Check if we're in a UPnP playback context
     if currentPlaybackContext != nil || loadPlaybackContext() != nil {
       let player = (notification.object as? PlayerCore) ?? PlayerCore.lastActive
@@ -1636,6 +1601,7 @@ class UPnPBrowserWindowController: NSWindowController {
         do {
           let items = try await UPnPManager.shared.browseContent(device: device, objectID: "0")
           await MainActor.run {
+            guard !self.isShowingSearchResults, self.selectedDevice?.id == device.id else { return }
             let oldCount = self.contentCache["0"]?.count ?? 0
             self.contentCache["0"] = self.sortedItems(items)
             self.reloadContentPreservingSelection()
@@ -1657,6 +1623,7 @@ class UPnPBrowserWindowController: NSWindowController {
         do {
           let items = try await UPnPManager.shared.browseContent(device: device, objectID: refreshingContainerID)
           await MainActor.run {
+            guard !self.isShowingSearchResults, self.selectedDevice?.id == device.id else { return }
             let oldCount = self.contentCache[refreshingContainerID]?.count ?? 0
             self.contentCache[refreshingContainerID] = self.sortedItems(items)
             // Current non-root views (favorites and direct container browsing) are flattened roots.
@@ -1752,6 +1719,14 @@ class UPnPBrowserWindowController: NSWindowController {
       return
     }
     
+    // Object IDs are only unique per device.
+    if selectedDevice?.id != device.id {
+      contentCache.removeAll()
+      containerParentByID.removeAll()
+      containerTitleByID.removeAll()
+    }
+    containerTitleByID["0"] = device.friendlyName
+    searchField?.stringValue = ""
     // Select the device
     selectedDevice = device
     currentContainerID = favorite.containerID
@@ -1849,10 +1824,11 @@ class UPnPBrowserWindowController: NSWindowController {
       if !thumbnailLoading.contains(key) {
         thumbnailLoading.insert(key)
         URLSession.shared.dataTask(with: artURL) { [weak self] data, _, _ in
-          guard let self = self else { return }
-          defer { self.thumbnailLoading.remove(key) }
+          // Failed thumbnails stay in `thumbnailLoading` so they are not retried on every redraw.
           guard let data = data, let image = NSImage(data: data) else { return }
           DispatchQueue.main.async {
+            guard let self = self else { return }
+            self.thumbnailLoading.remove(key)
             self.thumbnailCache[key] = image
             outlineView.reloadItem(item)
           }
@@ -2013,6 +1989,7 @@ extension UPnPBrowserWindowController: NSOutlineViewDataSource, NSOutlineViewDel
       textField.isEditable = false
       textField.isBordered = false
       textField.backgroundColor = .clear
+      textField.lineBreakMode = .byTruncatingTail
       textField.translatesAutoresizingMaskIntoConstraints = false
       cell?.addSubview(textField)
       cell?.textField = textField
@@ -2311,7 +2288,10 @@ extension UPnPBrowserWindowController: NSMenuDelegate {
   }
 
   @objc private func removeFavoriteFromList(_ sender: NSMenuItem) {
-    let row = sender.tag
+    removeFavorite(atRow: sender.tag)
+  }
+
+  fileprivate func removeFavorite(atRow row: Int) {
     guard row >= 0, row < favorites.count else { return }
     let favorite = favorites.remove(at: row)
     saveFavorites()
@@ -2350,18 +2330,15 @@ extension UPnPBrowserWindowController: NSMenuDelegate {
   private func buildPath(for item: UPnPItem) -> String {
     var path = item.title
     var currentID = item.parentID
-    
-    while currentID != "0" && currentID != "" {
-      for (_, items) in contentCache {
-        if let parent = items.first(where: { $0.id == currentID }) {
-          path = parent.title + " > " + path
-          currentID = parent.parentID
-          break
-        }
-      }
-      if currentID == item.parentID { break }
+    var visited: Set<String> = [item.id]
+    let known = contentCache.values.flatMap { $0 }
+
+    while currentID != "0" && currentID != "" && visited.insert(currentID).inserted,
+          let parent = known.first(where: { $0.id == currentID }) {
+      path = parent.title + " > " + path
+      currentID = parent.parentID
     }
-    
+
     return path
   }
   
@@ -2377,6 +2354,20 @@ extension UPnPBrowserWindowController: NSMenuDelegate {
     if let encoded = try? JSONEncoder().encode(favorites) {
       UPnPPreferences.set(encoded, forKey: UPnPPreferences.Key.favorites)
       favoritesTableView?.reloadData()
+    }
+  }
+}
+
+/// Favorites list that removes the selected row with the Delete key.
+private final class UPnPFavoritesTableView: NSTableView {
+  var onDelete: ((Int) -> Void)?
+
+  override func keyDown(with event: NSEvent) {
+    let deleteKeys: Set<UInt16> = [51, 117]
+    if deleteKeys.contains(event.keyCode), selectedRow >= 0 {
+      onDelete?(selectedRow)
+    } else {
+      super.keyDown(with: event)
     }
   }
 }

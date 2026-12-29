@@ -750,6 +750,7 @@
 "upnp.browser.status.search_results" = "Search results: %d";
 "upnp.browser.back" = "Back";
 "upnp.browser.search.placeholder" = "Search current folder";
+"upnp.browser.refresh" = "Refresh";
 "upnp.browser.refresh.current_folder" = "Refresh Current Folder";
 "upnp.browser.refresh.all_devices" = "Refresh All Devices";
 "upnp.browser.refresh.settings" = "Auto-Refresh Settings...";
@@ -766,11 +767,11 @@
 "mainmenu.file.open_upnp_browser" = "Open UPnP/DLNA Browser…";
 "upnp.browser.add_server" = "Add Server…";
 "upnp.browser.add_server.title" = "Add Remote DLNA Server";
-"upnp.browser.add_server.message" = "Enter the server description URL. A remote library, including one reached over Tailscale, looks like http://100.95.80.81:8200/rootDesc.xml.";
+"upnp.browser.add_server.message" = "Enter the server description URL. A remote library, including one reached over Tailscale, looks like http://192.168.1.10:8200/rootDesc.xml.";
 "upnp.browser.add_server.connect" = "Connect";
 "upnp.browser.menu.remove_server" = "Remove Remote Server";
 "upnp.browser.status.connecting" = "Connecting to remote server…";
-"upnp.browser.status.invalid_server_url" = "Enter an HTTP description URL, for example http://100.95.80.81:8200/rootDesc.xml.";
+"upnp.browser.status.invalid_server_url" = "Enter an HTTP description URL, for example http://192.168.1.10:8200/rootDesc.xml.";
 "upnp.download.error.http" = "The server returned HTTP %d.";
 "upnp.download.error.incomplete" = "The download ended before the whole file was received.";
 "upnp.download.show_in_finder" = "Show in Finder";
