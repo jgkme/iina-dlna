@@ -32,15 +32,19 @@ class PrefOSCToolbarSettingsSheetController: NSWindowController, PrefOSCToolbarC
     super.windowDidLoad()
     currentItemsView.registerForDraggedTypes([.iinaOSCAvailableToolbarButtonType, .iinaOSCCurrentToolbarButtonType])
     currentItemsView.currentItemsViewDelegate = self
-    currentItemsView.initItems(fromItems: PrefUIViewController.oscToolbarButtons)
+    currentItemsView.initItems(fromItems: Preference.oscToolbarButtons)
 
-    let allButtonTypes: [Preference.ToolBarButton] = [.settings, .playlist, .pip, .fullScreen, .musicMode, .subTrack, .screenshot, .plugins]
+    var allButtonTypes: [Preference.ToolBarButton] = [.settings, .playlist, .pip, .fullScreen, .musicMode, .subTrack, .screenshot, .plugins]
+    if #available(macOS 13, *) {
+      allButtonTypes.append(.liveText)
+    }
     for type in allButtonTypes {
       let itemViewController = PrefOSCToolbarDraggingItemViewController(buttonType: type)
       itemViewController.availableItemsView = availableItemsView
       itemViewControllers.append(itemViewController)
       itemViewController.view.translatesAutoresizingMaskIntoConstraints = false
       availableItemsView.addView(itemViewController.view, in: .top)
+      itemViewController.view.widthAnchor.constraint(equalTo: availableItemsView.widthAnchor).isActive = true
     }
   }
 
@@ -147,7 +151,7 @@ class PrefOSCToolbarCurrentItemsView: NSStackView, NSDraggingSource {
   }
 
   func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
-    if let itemBeingDragged = itemBeingDragged {
+    if let itemBeingDragged {
       // remove the dragged view and insert a placeholder at its position.
       let index = views.firstIndex(of: itemBeingDragged)!
       removeView(itemBeingDragged)
@@ -157,7 +161,7 @@ class PrefOSCToolbarCurrentItemsView: NSStackView, NSDraggingSource {
   }
 
   func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
-    guard let window = window else { return }
+    guard let window else { return }
     let windowPoint = window.convertFromScreen(NSRect(origin: screenPoint, size: .zero)).origin
     let inView = frame.contains(windowPoint)
     session.animatesToStartingPositionsOnCancelOrFail = inView

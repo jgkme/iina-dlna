@@ -25,13 +25,14 @@ fileprivate extension Process {
 @objc protocol JavascriptAPIUtilsExportable: JSExport {
   func fileInPath(_ file: String) -> Bool
   func resolvePath(_ path: String) -> String?
-  func exec(_ file: String, _ args: [String], _ cwd: JSValue?, _ stdoutHook_: JSValue?, _ stderrHook_: JSValue?) -> JSValue?
+  func exec(_ file: String, _ args_: Any, _ cwd: JSValue?, _ stdoutHook_: JSValue?, _ stderrHook_: JSValue?) -> JSValue?
   func ask(_ title: String) -> Bool
   func prompt(_ title: String) -> String?
   func chooseFile(_ title: String, _ options: [String: Any]) -> Any
   func keychainWrite(_ service: String, _ name: String, _ password: String) -> Any
   func keychainRead(_ service: String, _ name: String) -> Any
   func open(_ url: String) -> Bool
+  func preferredLocalizations() -> Any
 }
 
 class JavascriptAPIUtils: JavascriptAPI, JavascriptAPIUtilsExportable {
@@ -91,8 +92,13 @@ class JavascriptAPIUtils: JavascriptAPI, JavascriptAPIUtilsExportable {
     return parsePath(path).path
   }
 
-  func exec(_ file: String, _ args: [String], _ cwd: JSValue?, _ stdoutHook_: JSValue?, _ stderrHook_: JSValue?) -> JSValue? {
+  func exec(_ file: String, _ args_: Any, _ cwd: JSValue?, _ stdoutHook_: JSValue?, _ stderrHook_: JSValue?) -> JSValue? {
     guard permitted(to: .accessFileSystem) else {
+      return nil
+    }
+    
+    guard let args = args_ as? [String] else {
+      throwError(withMessage: "The exec args parameter must be a string array")
       return nil
     }
 
@@ -154,7 +160,7 @@ class JavascriptAPIUtils: JavascriptAPI, JavascriptAPIUtilsExportable {
       process.environment = ["LC_ALL": "en_US.UTF-8"]
       process.launchPath = path
       process.arguments = args
-      if let cwd = cwd, cwd.isString, let cwdPath = parsePath(cwd.toString()).path {
+      if let cwd, cwd.isString, let cwdPath = parsePath(cwd.toString()).path {
         process.currentDirectoryPath = cwdPath
       }
       process.standardOutput = stdout
@@ -171,13 +177,26 @@ class JavascriptAPIUtils: JavascriptAPI, JavascriptAPIUtilsExportable {
         stderrHook = hookVal
       }
 
+      // An empty read means EOF. The handlers are also cleared after the process
+      // exits, but that runs on pluginInstance.queue, which a long-running exec
+      // can block, and until then the handler would keep firing on a spinning CPU.
       stdout.fileHandleForReading.readabilityHandler = { file in
-        guard let output = String(data: file.availableData, encoding: .utf8) else { return }
+        let data = file.availableData
+        guard !data.isEmpty else {
+          file.readabilityHandler = nil
+          return
+        }
+        guard let output = String(data: data, encoding: .utf8) else { return }
         stdoutContent += output
         stdoutHook?.call(withArguments: [output])
       }
       stderr.fileHandleForReading.readabilityHandler = { file in
-        guard let output = String(data: file.availableData, encoding: .utf8) else { return }
+        let data = file.availableData
+        guard !data.isEmpty else {
+          file.readabilityHandler = nil
+          return
+        }
+        guard let output = String(data: data, encoding: .utf8) else { return }
         stderrContent += output
         stderrHook?.call(withArguments: [output])
       }
@@ -248,7 +267,7 @@ class JavascriptAPIUtils: JavascriptAPI, JavascriptAPIUtilsExportable {
     }
     // might be a file path
     let (path, isLocal) = parsePath(url)
-    guard let path = path else {
+    guard let path else {
       log("utils.open: path cannot be found", level: .error)
       return false
     }
@@ -261,5 +280,9 @@ class JavascriptAPIUtils: JavascriptAPI, JavascriptAPIUtilsExportable {
       NSWorkspace.shared.open(fileURL)
       return true
     } ?? false
+  }
+
+  func preferredLocalizations() -> Any {
+    return Bundle.main.preferredLocalizations
   }
 }

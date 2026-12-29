@@ -3,6 +3,7 @@ extend-exclude = [
     ".git/",
     "deps/",
     "iina.xcodeproj/",
+    "iina/Assets.xcassets/Symbols/**/*.svg",
     "**/*.strings",
 ]
 ignore-hidden = false
@@ -14,11 +15,20 @@ extend-ignore-re = [
     'apiKey = "[^"]+"',
     "V\\[alue\\]",
     "ba!",
+    # Ignore the token declaration in AssrtSubtitle.
+    "5IzWrb.*",
+    # UPnP confuses the camel case parser (typos issue #1002).
+    "\\w*UPnP\\w*",
+    "\\w*[Uu]pnp\\w*",
+    "\\w*DLNA\\w*",
+    "\\w*[Dd]lna\\w*",
 ]
 
 [default.extend-words]
 "abitrate" = "abitrate"
+"audioboost" = "audioboost"
 "splitted" = "splitted"
+"writeable" = "writeable"
 
 [default.extend-identifiers]
 "caf" = "caf"
@@ -26,7 +36,6 @@ extend-ignore-re = [
 "customObjectInstantitationMethod" = "customObjectInstantitationMethod"
 "iy" = "iy"
 "reloadSavedIINAfilters" = "reloadSavedIINAfilters"
-"ScreenshootOSDView" = "ScreenshootOSDView"
 "tak" = "tak"
 "videoParamsMaxCll" = "videoParamsMaxCll"
 "CPSProcessSerNum" = "CPSProcessSerNum"

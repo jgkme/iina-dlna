@@ -14,7 +14,7 @@ class FilterWindowController: NSWindowController, NSWindowDelegate {
     return NSNib.Name("FilterWindowController")
   }
 
-  @objc let monospacedFont: NSFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+  @objc let monospacedFont: NSFont = .monospacedDigitFont(for: .regular)
 
   @IBOutlet weak var splitView: NSSplitView!
   @IBOutlet weak var splitViewUpperView: NSView!
@@ -151,7 +151,6 @@ class FilterWindowController: NSWindowController, NSWindowDelegate {
 
   private func syncSavedFilter() {
     Preference.set(savedFilters.map { $0.toDict() }, for: filterType == MPVProperty.af ? .savedAudioFilters : .savedVideoFilters)
-    AppDelegate.shared.menuController?.updateSavedFilters(forType: filterType, from: savedFilters)
     UserDefaults.standard.synchronize()
   }
 
@@ -347,7 +346,7 @@ extension FilterWindowController: KeyRecordViewDelegate {
 extension FilterWindowController {
 
   @IBAction func addSavedFilterAction(_ sender: Any) {
-    if let currentFilter = currentFilter {
+    if let currentFilter {
       let filter = SavedFilter(name: saveFilterNameTextField.stringValue,
                                filterString: currentFilter.stringFormat,
                                shortcutKey: keyRecordView.currentKey,
@@ -555,7 +554,7 @@ class NewFilterSheetViewController: NSViewController, NSTableViewDelegate, NSTab
 
 }
 
-/* For preventing crash due to to adding filter with no name */
+/* For preventing crash due to adding filter with no name */
 extension NewFilterSheetViewController: NSTextFieldDelegate {
   func controlTextDidChange(_ obj: Notification) {
     if let textField = obj.object as? NSTextField {

@@ -13,8 +13,21 @@ class AboutWindowContributorAvatarItem: NSCollectionViewItem {
 
   static let imageCache = NSCache<NSString, NSImage>()
 
+  override func loadView() {
+    let imageView = NSImageView()
+    imageView.imageScaling = .scaleProportionallyDown
+    imageView.translatesAutoresizingMaskIntoConstraints = false
+
+    let container = NSView(frame: NSRect(x: 0, y: 0, width: 50, height: 50))
+    container.addSubview(imageView)
+    imageView.padding(.all)
+
+    self.view = container
+    self.imageView = imageView
+  }
+
   override func viewDidLoad() {
-    guard let imageView = imageView else { return }
+    guard let imageView else { return }
     imageView.wantsLayer = true
     imageView.layer?.shadowColor = NSColor.controlBackgroundColor.cgColor
     imageView.layer?.shadowOffset = CGSize(width: 0, height: 1)
@@ -22,7 +35,7 @@ class AboutWindowContributorAvatarItem: NSCollectionViewItem {
   }
 
   override func viewDidLayout() {
-    guard let imageView = imageView else { return }
+    guard let imageView else { return }
     imageView.layer?.cornerRadius = imageView.frame.width / 2
   }
 

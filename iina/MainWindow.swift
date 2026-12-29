@@ -8,7 +8,7 @@
 
 import Cocoa
 
-class MainWindow: NSWindow {
+class MainWindow: CommonWindow {
   var forceKeyAndMain = false
 
   override func keyDown(with event: NSEvent) {
@@ -61,8 +61,10 @@ class MainWindow: NSWindow {
 
 class MainWindowContentView: NSView {
   override func resetCursorRects() {
-    guard let controller = window?.windowController as? MainWindowController, controller.sideBarStatus == .playlist else { return }
-    addCursorRect(controller.playlistDraggingRect, cursor: .resizeLeftRight)
+    guard let controller = window?.windowController as? MainWindowController else { return }
+    for panel in controller.sidebars.panels where panel.isShowing {
+      addCursorRect(controller.sidebars.resizeHandleRect(for: panel.side), cursor: .resizeLeftRight)
+    }
   }
 
   /// Invoked automatically when the view’s geometry changes such that its tracking areas need to be recalculated.

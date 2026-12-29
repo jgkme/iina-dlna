@@ -8,6 +8,16 @@
 
 import Cocoa
 
+fileprivate extension NSImage.SymbolConfiguration {
+  static let playIconConfig = {
+    if #available(macOS 26.0, *) {
+      NSImage.SymbolConfiguration(pointSize: 24, weight: .bold)
+    } else {
+      NSImage.SymbolConfiguration(pointSize: 24, weight: .regular)
+    }
+  }()
+}
+
 class PlayerWindowController: NSWindowController, NSWindowDelegate {
 
   unowned var player: PlayerCore
@@ -29,14 +39,24 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
 
   init(playerCore: PlayerCore) {
     self.player = playerCore
-    subsystem = Logger.makeSubsystem("window\(player.playerNumber)")
+    subsystem = Logger.makeSubsystem("window\(player.playerNumber)", ["macwindow"])
     super.init(window: nil)
+    window = makeWindow()
+  }
+
+  func makeWindow() -> NSWindow {
+    fatalError("Subclasses must override makeWindow()")
+  }
+
+  func setUpWindowIfNeeded() {
+    guard !loaded else { return }
+    setUpWindow()
   }
 
   required init?(coder: NSCoder) {
     fatalError("init(coder:) has not been implemented")
   }
-  
+
   // Cached user defaults values
   internal lazy var followGlobalSeekTypeWhenAdjustSlider: Bool = Preference.bool(for: .followGlobalSeekTypeWhenAdjustSlider)
   internal lazy var useExactSeek: Preference.SeekOption = Preference.enum(for: .useExactSeek)
@@ -50,9 +70,13 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
   
   internal var observedPrefKeys: [Preference.Key] = [
     .enableToneMapping,
+    .enableToneMappingParamOverride,
+    .enableToneMappingTargetPeakOverride,
     .toneMappingTargetPeak,
     .loadIccProfile,
     .toneMappingAlgorithm,
+    .toneMappingParamOverride,
+    .toneMappingTargetPeakOverride,
     .themeMaterial,
     .showRemainingTime,
     .alwaysFloatOnTop,
@@ -71,13 +95,17 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
   ]
   
   override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey : Any]?, context: UnsafeMutableRawPointer?) {
-    guard let keyPath = keyPath, let change = change else { return }
+    guard let keyPath, let change else { return }
     
     switch keyPath {
     case PK.enableToneMapping.rawValue,
+      PK.enableToneMappingParamOverride.rawValue,
+      PK.enableToneMappingTargetPeakOverride.rawValue,
       PK.toneMappingTargetPeak.rawValue,
       PK.loadIccProfile.rawValue,
-      PK.toneMappingAlgorithm.rawValue:
+      PK.toneMappingAlgorithm.rawValue,
+      PK.toneMappingParamOverride.rawValue,
+      PK.toneMappingTargetPeakOverride.rawValue:
       videoView.refreshEdrMode()
     case PK.themeMaterial.rawValue:
       if let newValue = change[.newKey] as? Int {
@@ -124,10 +152,6 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
       if let newValue = change[.newKey] as? Int {
         doubleClickAction = Preference.MouseClickAction(rawValue: newValue)!
       }
-    case PK.playlistShowMetadata.rawValue, PK.playlistShowMetadataInMusicMode.rawValue:
-      if player.isPlaylistVisible {
-        player.mainWindow.playlistView.playlistTableView.reloadData()
-      }
     case PK.autoSwitchToMusicMode.rawValue:
       player.overrideAutoSwitchToMusicMode = false
     default:
@@ -135,12 +159,12 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
     }
   }
 
-  @IBOutlet weak var volumeSlider: NSSlider!
-  @IBOutlet weak var muteButton: NSButton!
-  @IBOutlet weak var playButton: NSButton!
-  @IBOutlet weak var playSlider: PlaySlider!
-  @IBOutlet weak var rightLabel: DurationDisplayTextField!
-  @IBOutlet weak var leftLabel: DurationDisplayTextField!
+  var volumeSlider: NSSlider!
+  var muteButton: VolumeButton!
+  var playButton: NSButton!
+  var playSlider: PlaySlider!
+  var rightLabel: DurationDisplayTextField!
+  var leftLabel: DurationDisplayTextField!
 
   /** Differentiate between single clicks and double clicks. */
   internal var singleClickTimer: Timer?
@@ -178,14 +202,14 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
 
   // MARK: - Initialization
 
-  override func windowDidLoad() {
-    super.windowDidLoad()
+  /// Builds the window's contents. Subclasses must call `super.setUpWindow()`.
+  func setUpWindow() {
     loaded = true
     // Issue #5319 seemed to be triggered by the window not loading. Need to know when the window
     // has loaded to be able to debug such issues.
     log("Player window has been loaded")
 
-    guard let window = window else { return }
+    guard let window else { return }
     
     // Insert `menuActionHandler` into the responder chain
     menuActionHandler = MainMenuActionHandler(playerCore: player)
@@ -200,6 +224,40 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
     
     addObserver(to: .default, forName: .iinaMediaTitleChanged, object: player) { [unowned self] _ in
         self.updateTitle()
+    }
+
+    self.playButton = NSButton(image: .sf("play.fill", withConfiguration: .playIconConfig)!,
+                               target: self, action: #selector(playButtonAction))
+
+    self.muteButton = VolumeButton(player: player, target: self, action: #selector(muteButtonAction))
+    muteButton.size(width: 24, height: 24)
+
+    self.volumeSlider = VolumeSlider()
+    volumeSlider.translatesAutoresizingMaskIntoConstraints = false
+    volumeSlider.refusesFirstResponder = true
+    volumeSlider.controlSize = .mini
+    volumeSlider.minValue = 0
+    volumeSlider.maxValue = Double(Preference.integer(for: .maxVolume))
+    volumeSlider.target = self
+    volumeSlider.action = #selector(volumeSliderChanges)
+
+    self.playSlider = PlaySlider()
+    playSlider.translatesAutoresizingMaskIntoConstraints = false
+    // Keep the timeline left-to-right so RTL layouts don't seek to the mirrored position (#6504).
+    playSlider.userInterfaceLayoutDirection = .leftToRight
+    playSlider.refusesFirstResponder = true
+    playSlider.minValue = 0
+    playSlider.maxValue = 100
+    playSlider.target = self
+    playSlider.action = #selector(playSliderChanges)
+
+    self.leftLabel = DurationDisplayTextField(labelWithString: "-:--:--")
+    self.rightLabel = DurationDisplayTextField(labelWithString: "-:--:--")
+    [leftLabel, rightLabel].forEach { label in
+      label!.translatesAutoresizingMaskIntoConstraints = false
+      label!.controlSize = .mini
+      label!.setContentHuggingPriority(.init(251), for: .horizontal)
+      label!.wantsLayer = true
     }
 
     leftLabel.mode = .current
@@ -239,9 +297,10 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
   }
 
   internal func setMaterial(_ theme: Preference.Theme?) {
-    guard let window = window, let theme = theme else { return }
+    guard let window, let theme else { return }
 
     window.appearance = NSAppearance(iinaTheme: theme)
+    window.backgroundColor = window.effectiveAppearance.isDark ? .black : .white
   }
 
   // MARK: - Mouse / Trackpad events
@@ -260,9 +319,10 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
       }
     } else {
       // - mpv command
+      guard let command = keyBinding.action.first else { return false }
       let returnValue: Int32
       // execute the command
-      switch keyBinding.action.first! {
+      switch command {
 
       case MPVCommand.abLoop.rawValue:
         abLoop()
@@ -282,7 +342,7 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
 
       case MPVCommand.screenshot.rawValue:
         return player.screenshot(fromKeyBinding: keyBinding)
-        
+
       default:
         returnValue = player.mpv.command(rawString: keyBinding.rawAction)
       }
@@ -367,8 +427,8 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
   }
 
   override func mouseUp(with event: NSEvent) {
-    guard !self.isMouseEvent(event, inAnyOf: mouseActionDisabledViews) else { return }
-    
+    guard !event.inAnyOf(mouseActionDisabledViews) else { return }
+
     PluginInputManager.handle(
       input: PluginInputManager.Input.mouse, event: .mouseUp, player: player,
       arguments: mouseEventArgs(event), defaultHandler: { [self] in
@@ -406,8 +466,8 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
   }
 
   override func rightMouseUp(with event: NSEvent) {
-    guard !isMouseEvent(event, inAnyOf: mouseActionDisabledViews) else { return }
-    
+    guard !event.inAnyOf(mouseActionDisabledViews) else { return }
+
     PluginInputManager.handle(
       input: PluginInputManager.Input.rightMouse, event: .mouseUp, player: player,
       arguments: mouseEventArgs(event), defaultHandler: {
@@ -416,7 +476,7 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
   }
 
   override func otherMouseUp(with event: NSEvent) {
-    guard !isMouseEvent(event, inAnyOf: mouseActionDisabledViews) else { return }
+    guard !event.inAnyOf(mouseActionDisabledViews) else { return }
     
     PluginInputManager.handle(
       input: PluginInputManager.Input.otherMouse, event: .mouseUp, player: player,
@@ -544,7 +604,7 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
   func windowDidBecomeMain(_ notification: Notification) {
     PlayerCore.lastActive = player
     NowPlayingInfoManager.shared.updateInfo(withTitle: true)
-    AppDelegate.shared.menuController?.updatePluginMenu()
+    AppDelegate.shared.menuController.updatePluginMenu()
 
     NotificationCenter.default.post(name: .iinaMainWindowChanged, object: true)
   }
@@ -581,26 +641,9 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
     fatalError("Must implement in the subclass")
   }
   
-  func volumeIcon() -> NSImage? {
-    guard !player.info.isMuted else { return NSImage(named: "mute") }
-    switch Int(player.info.volume) {
-    case 0:
-      return NSImage(named: "volume-0")
-    case 1...33:
-      return NSImage(named: "volume-1")
-    case 34...66:
-      return NSImage(named: "volume-2")
-    case 67...1000:
-      return NSImage(named: "volume")
-    default:
-      log("Volume level \(player.info.volume) is invalid", level: .error)
-      return nil
-    }
-  }
-
   func updateVolume() {
     volumeSlider.doubleValue = player.info.volume
-    muteButton.state = player.info.isMuted ? .on : .off
+    muteButton.update()
   }
   
   func updatePlayTime(withDuration: Bool, andProgressBar: Bool) {
@@ -634,12 +677,12 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
   
   func updatePlayButtonState(paused: Bool) {
     guard loaded else { return }
-    playButton.image = NSImage(named: paused ? "play" : "pause")
+    playButton.image = .sf(paused ? "play.fill" : "pause.fill", withConfiguration: .playIconConfig)
   }
 
   /** This method will not set `isOntop`! */
   func setWindowFloatingOnTop(_ onTop: Bool, updateOnTopStatus: Bool = true) {
-    guard let window = window else { return }
+    guard let window else { return }
     window.level = onTop ? .iinaFloating : .normal
     if (updateOnTopStatus) {
       self.isOntop = onTop
@@ -655,10 +698,15 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
   /// If a video is actively being played then there is no need to force a draw as the view is actively being drawn. Otherwise the view
   /// must be drawn. Video tracks can be images or cover art. Even when there isn't a video track drawing sometimes must be forced
   /// to clear a previous image, such as when an audio only file is played in the main window after it was used to play a video.
-  func forceDraw(_ reason: String) {
+  /// - Parameters:
+  ///   - reason: Reason for forcing drawing.
+  ///   - always: Draw even when playback is in progress and there isn't a video track. Used to clear any previous image.
+  func forceDraw(_ reason: String, always: Bool = false) {
     guard player.info.state.active else { return }
-    let notVideo = player.info.currentTrack(.video)?.isImage ?? true
-    guard player.info.state == .paused || notVideo else { return }
+    if !always {
+      let notVideo = player.info.currentTrack(.video)?.isImage ?? true
+      guard player.info.state == .paused || notVideo else { return }
+    }
     log("Forcing drawing, \(reason)")
     videoView.videoLayer.update(force: true)
   }
@@ -700,12 +748,6 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
     default:
       break
     }
-  }
-
-  internal func isMouseEvent(_ event: NSEvent, inAnyOf views: [NSView?]) -> Bool {
-    return views.filter { $0 != nil }.reduce(false, { (result, view) in
-      return result || view!.isMousePoint(view!.convert(event.locationInWindow, from: nil), in: view!.bounds)
-    })
   }
 
   // MARK: - Utils

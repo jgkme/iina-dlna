@@ -12,7 +12,7 @@ import JavaScriptCore
 // MARK: Core API
 
 @objc protocol JavascriptAPICoreExportable: JSExport {
-  func open(_ url: String)
+  func open(_ urlString: String)
   func osd(_ message: String)
   func pause()
   func resume()
@@ -26,6 +26,7 @@ import JavaScriptCore
   func getHistory() -> Any
   func getRecentDocuments() -> Any
   func getVersion() -> Any
+  func getTheme() -> [String: Any]
 }
 
 class JavascriptAPICore: JavascriptAPI, JavascriptAPICoreExportable {
@@ -50,8 +51,8 @@ class JavascriptAPICore: JavascriptAPI, JavascriptAPICoreExportable {
     }
   }
 
-  func open(_ url: String) {
-    if let url = parsePath(url, forceLocalPath: false).path {
+  func open(_ urlString: String) {
+    if let url = shouldOpenURL(urlString) {
       Utility.executeOnMainThread {
         player!.openURLString(url)
       }
@@ -135,6 +136,15 @@ class JavascriptAPICore: JavascriptAPI, JavascriptAPICoreExportable {
       "mpv": MPVOptionDefaults.shared.mpvVersion
     ]
   }
+
+  func getTheme() -> [String: Any] {
+    let theme: Preference.Theme = Preference.enum(for: .themeMaterial)
+    let appearance = NSAppearance(iinaTheme: theme) ?? NSApp.effectiveAppearance
+    return [
+      "appearance": appearance.isDark ? "dark" : "light",
+      "accentColor": NSColor.controlAccentColor.hexString
+    ]
+  }
 }
 
 // MARK: Sub API
@@ -206,7 +216,9 @@ fileprivate class TrackAPI: JavascriptAPI, TrackAPIExportable {
       log("loadTrack: the url must be a string", level: .error)
       return
     }
-    let url = URL(fileURLWithPath: urlString)
+    guard let urlString = shouldOpenURL(urlString) else { return }
+    let parsedURL = URL(string: urlString)
+    let url = parsedURL?.scheme == nil ? URL(fileURLWithPath: urlString) : parsedURL!
     switch type {
     case .audio: player!.loadExternalAudioFile(url)
     case .sub, .secondSub: player!.loadExternalSubFile(url)
@@ -236,9 +248,9 @@ fileprivate class WindowAPI: JavascriptAPI, CoreSubAPIExportable {
     case "ontop":
       return window.isOntop
     case "visible":
-      return window.window!.occlusionState == .visible
+      return window.window!.occlusionState.contains(.visible)
     case "sidebar":
-      return window.sideBarStatus == .settings ? window.quickSettingView.currentTab.name : NSNull()
+      return window.sidebars.isShowing(.settings) ? window.sidebars.quickSettingView.currentTab.name : NSNull()
     case "screens":
       let current = window.window!.screen!
       let main = NSScreen.main
@@ -286,16 +298,13 @@ fileprivate class WindowAPI: JavascriptAPI, CoreSubAPIExportable {
       guard let val = value as? Bool else { return }
       window.setWindowFloatingOnTop(val)
     case "sidebar":
-      if let name = value as? String {
-        if let tabType = QuickSettingViewController.TabViewType(name: name) {
-          window.showSettingsSidebar(tab: tabType, force: true, hideIfAlreadyShown: false)
-        } else if let tabType = PlaylistViewController.TabViewType(name: name) {
-          window.showPlaylistSidebar(tab: tabType, force: true, hideIfAlreadyShown: false)
+      let tab = value as? String
+      DispatchQueue.main.async {
+        if let tab {
+          window.sidebars.show(tab: tab, hideIfAlreadyShown: false)
         } else {
-          log("core.window.sidebar: Unknown sidebar name \"\(name)\"", level: .error)
+          window.sidebars.hideAllSideBars()
         }
-      } else {
-        window.hideSideBar(animate: true)
       }
     case "miniaturized":
       guard let val = value as? Bool else { return }
@@ -320,8 +329,11 @@ fileprivate class StatusAPI: JavascriptAPI, CoreSubAPIExportable {
     case "idle":
       return player!.info.state == .idle
     case "position":
+      player!.syncPositionIfNeeded()
       return player!.info.videoPosition?.second ?? NSNull()
     case "duration":
+      // When streaming the duration changes. Syncing the position will also update the duration.
+      player!.syncPositionIfNeeded()
       return player!.info.videoDuration?.second ?? NSNull()
     case "speed":
       return player!.info.playSpeed

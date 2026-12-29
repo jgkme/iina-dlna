@@ -8,76 +8,25 @@
 
 import Cocoa
 
+fileprivate let ui = UIHelper(scope: "initial")
+
 fileprivate extension NSUserInterfaceItemIdentifier {
   static let openFile = NSUserInterfaceItemIdentifier("openFile")
   static let openURL = NSUserInterfaceItemIdentifier("openURL")
-  static let openUPnP = NSUserInterfaceItemIdentifier("openUPnP")
-}
-
-fileprivate extension NSColor {
-  static let initialWindowActionButtonBackground = NSColor(named: .initialWindowActionButtonBackground)!
-  static let initialWindowActionButtonBackgroundHover = NSColor(named: .initialWindowActionButtonBackgroundHover)!
-  static let initialWindowActionButtonBackgroundPressed = NSColor(named: .initialWindowActionButtonBackgroundPressed)!
-  static let initialWindowLastFileBackground = NSColor(named: .initialWindowLastFileBackground)!
-  static let initialWindowLastFileBackgroundHover = NSColor(named: .initialWindowLastFileBackgroundHover)!
-  static let initialWindowLastFileBackgroundPressed = NSColor(named: .initialWindowLastFileBackgroundPressed)!
-  static let initialWindowBetaLabel = NSColor(named: .initialWindowBetaLabel)!
-  static let initialWindowNightlyLabel = NSColor(named: .initialWindowNightlyLabel)!
-  static let initialWindowDebugLabel = NSColor(named: .initialWindowDebugLabel)!
-}
-
-fileprivate class GrayHighlightRowView: NSTableRowView {
-  override func drawSelection(in dirtyRect: NSRect) {
-    if self.selectionHighlightStyle != .none {
-      let selectionRect = NSInsetRect(self.bounds, 0, 0)
-      NSColor.initialWindowLastFileBackground.setFill()
-      let selectionPath = NSBezierPath.init(roundedRect: selectionRect, xRadius: 4, yRadius: 4)
-      selectionPath.fill()
-    }
-  }
-
-  func setHoverHighlight() {
-    self.wantsLayer = true
-    self.layer?.cornerRadius = 6
-    self.layer?.backgroundColor = NSColor.initialWindowActionButtonBackgroundHover.cgColor
-  }
-
-  func unsetHoverHighlight() {
-    self.wantsLayer = true
-    self.layer?.cornerRadius = 6
-    self.layer?.backgroundColor = NSColor.initialWindowActionButtonBackground.cgColor
-  }
+  static let playbackHistory = NSUserInterfaceItemIdentifier("playbackHistory")
 }
 
 class InitialWindowController: NSWindowController {
-
-  override var windowNibName: NSNib.Name {
-    return NSNib.Name("InitialWindowController")
-  }
-
   weak var player: PlayerCore!
 
   var loaded = false
 
-  @IBOutlet weak var recentFilesTableView: NSTableView!
-  @IBOutlet weak var appIcon: NSImageView!
-  @IBOutlet weak var versionLabel: NSTextField!
-  @IBOutlet weak var visualEffectView: NSVisualEffectView!
-  @IBOutlet weak var leftOverlayView: NSView!
-  @IBOutlet weak var mainView: NSView!
-  @IBOutlet weak var betaIndicatorView: BetaIndicatorView!
-  @IBOutlet weak var betaTextField: NSTextField!
-  @IBOutlet weak var lastFileContainerView: InitialWindowViewActionButton!
-  @IBOutlet weak var lastFileIcon: NSImageView!
-  @IBOutlet weak var lastFileNameLabel: NSTextField!
-  @IBOutlet weak var lastPositionLabel: NSTextField!
-  @IBOutlet weak var recentFilesTableTopConstraint: NSLayoutConstraint!
+  var playbackHistoryTableView: NSTableView!
 
   private let observedPrefKeys: [Preference.Key] = [.themeMaterial]
-  private var currentlyHoveredRow: GrayHighlightRowView?
 
   override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey : Any]?, context: UnsafeMutableRawPointer?) {
-    guard let keyPath = keyPath, let change = change else { return }
+    guard let keyPath, let change else { return }
 
     switch keyPath {
 
@@ -91,10 +40,7 @@ class InitialWindowController: NSWindowController {
     }
   }
 
-  lazy var recentDocuments: [URL] = {
-    makeRecentDocumentsList()
-  }()
-  private var lastPlaybackURL: URL?
+  private var playbackHistory: [PlaybackHistory] { HistoryController.shared.history }
 
   init(playerCore: PlayerCore) {
     self.player = playerCore
@@ -105,130 +51,237 @@ class InitialWindowController: NSWindowController {
     fatalError("init(coder:) has not been implemented")
   }
 
-  private func makeRecentDocumentsList() -> [URL] {
-    // Need to call resolvingSymlinksInPath() on both sides, because it changes "/private/var" to "/var" as a special case,
-    // even though "/var" points to "/private/var" (i.e. it changes it the opposite direction from what is expected).
-    // This is probably a kludge on Apple's part to avoid breaking legacy FreeBSD code.
-    NSDocumentController.shared.recentDocumentURLs.filter { $0.resolvingSymlinksInPath() != lastPlaybackURL?.resolvingSymlinksInPath() }
+  override func showWindow(_ sender: Any?) {
+    if !loaded {
+      createWindow()
+    }
+    super.showWindow(sender)
   }
 
-  override func windowDidLoad() {
-    super.windowDidLoad()
-    loaded = true
+  private func createWindow() {
+    let paddingH = CGFloat(32)
+    let tablePaddingV = CGFloat(32)
 
-    appIcon.unregisterDraggedTypes()
+    let window = CommonWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 560, height: 440),
+      styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+      backing: .buffered,
+      defer: false
+    )
+    window.setFrameAutosaveName("IINAWelcomeWindow")
+    window.titlebarAppearsTransparent = true
+    window.titleVisibility = .hidden
+    window.isMovableByWindowBackground = true
 
-    window?.titlebarAppearsTransparent = true
-    window?.titleVisibility = .hidden
-    window?.isMovableByWindowBackground = true
+    let contentView = InitialWindowContentView()
+    window.contentView = contentView
+    window.initialFirstResponder = contentView
 
-    window?.contentView?.registerForDraggedTypes([.nsFilenames, .nsURL, .string])
-
+    let mainView = NSView()
+    mainView.translatesAutoresizingMaskIntoConstraints = false
     mainView.wantsLayer = true
+    contentView.addSubview(mainView)
+    mainView.padding(.all)
+
+    let visualEffectView = NSVisualEffectView()
+    visualEffectView.translatesAutoresizingMaskIntoConstraints = false
+    visualEffectView.blendingMode = .behindWindow
+    visualEffectView.material = .underWindowBackground
+    visualEffectView.state = .active
+    mainView.addSubview(visualEffectView)
+    visualEffectView.padding(.all)
+
+    let overlayView = GradientOverlayView()
+    overlayView.translatesAutoresizingMaskIntoConstraints = false
+    mainView.addSubview(overlayView)
+    overlayView.padding(.all)
+
+    let infoButton = NSButton()
+    infoButton.translatesAutoresizingMaskIntoConstraints = false
+    infoButton.bezelStyle = .circular
+    infoButton.isBordered = false
+    infoButton.controlSize = .large
+    infoButton.image = .sf("info.circle")?.tinted(.systemOrange)
+    infoButton.target = self
+    infoButton.action = #selector(showBetaInfoPopover)
+    mainView.addSubview(infoButton)
+    infoButton.padding(.trailing(16), .top(16))
+
+    // header
+
+    let iconImage = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+    let appIcon = ui.image(iconImage, size: 68)
+    appIcon.translatesAutoresizingMaskIntoConstraints = false
+
+    let iinaLabel = NSTextField(labelWithString: "IINA")
+    iinaLabel.font = .systemFont(ofSize: 20, weight: .bold)
+    let versionLabel = NSTextField(labelWithString: "")
+    versionLabel.translatesAutoresizingMaskIntoConstraints = false
+    versionLabel.textColor = .secondaryLabelColor
+
+    let header = ui.hStack(spacing: 12, appIcon, ui.vStack(spacing: 4, iinaLabel, versionLabel))
+    mainView.addSubview(header)
+    header.padding(.top(48), .leading(paddingH - 6), .trailing(paddingH))
+
+    // open button
+
+    let openFileButton = ui.button("open", target: AppDelegate.shared,
+                                   action: #selector(AppDelegate.openFile(_:)))
+    let openURLButton = ui.button("open_url", target: AppDelegate.shared,
+                                  action: #selector(AppDelegate.openURL(_:)))
+    let openUPnPButton = NSButton(title: NSLocalizedString("upnp.welcome.open", comment: "DLNA…"),
+                                  target: AppDelegate.shared,
+                                  action: #selector(AppDelegate.showUPnPBrowser(_:)))
+    openUPnPButton.translatesAutoresizingMaskIntoConstraints = false
+    openFileButton.controlSize = .large
+    openURLButton.controlSize = .large
+    openUPnPButton.controlSize = .large
+    let actions = ui.hStack(spacing: 12, openFileButton, openURLButton, openUPnPButton)
+    mainView.addSubview(actions)
+    actions.padding(.top(64), .trailing(paddingH))
+
+    // playback history table
+
+    self.playbackHistoryTableView = HoverSelectTableView()
+    playbackHistoryTableView.headerView = nil
+    playbackHistoryTableView.backgroundColor = .clear
+    playbackHistoryTableView.rowHeight = 32
+    playbackHistoryTableView.style = .plain
+    playbackHistoryTableView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+    playbackHistoryTableView.intercellSpacing = NSSize(width: 0, height: playbackHistoryTableView.intercellSpacing.height)
+    playbackHistoryTableView.addTableColumn(NSTableColumn(identifier: .playbackHistory))
+    let scrollView = NSScrollView()
+    scrollView.translatesAutoresizingMaskIntoConstraints = false
+    scrollView.drawsBackground = false
+    scrollView.hasVerticalScroller = true
+    scrollView.autohidesScrollers = true
+    scrollView.verticalScroller?.controlSize = .mini
+    scrollView.documentView = playbackHistoryTableView
+
+    mainView.addSubview(scrollView)
+    scrollView.spacing(.top(tablePaddingV), to: header).padding(.bottom(tablePaddingV), .horizontal(paddingH - 6))
+
+    self.window = window
+    // make the content view the first responder, so key events are received by keyDown()
+    playbackHistoryTableView.refusesFirstResponder = true
+    window.autorecalculatesKeyViewLoop = false
+    window.initialFirstResponder = contentView
+    window.makeFirstResponder(nil)
+
+    loaded = true
+    appIcon.unregisterDraggedTypes()
+    contentView.registerForDraggedTypes([.nsFilenames, .nsURL, .string])
 
     let infoDict = InfoDictionary.shared
     let (version, build) = infoDict.version
-
-    betaTextField.stringValue = infoDict.buildType.description
-
     switch infoDict.buildType {
     case .release:
       versionLabel.stringValue = version
+      infoButton.isHidden = true
     case .beta:
       versionLabel.stringValue = "\(version) (build \(build))"
-      betaIndicatorView.isHidden = false
     case .nightly:
-      versionLabel.stringValue = "\(version)+g\(InfoDictionary.shared.shortCommitSHA ?? "")"
-      betaIndicatorView.isHidden = false
+      versionLabel.stringValue = "\(version)+g\(infoDict.shortCommitSHA ?? "")"
     case .debug:
-      versionLabel.stringValue = "\(version)+g\(InfoDictionary.shared.shortCommitSHA ?? "")"
-      betaIndicatorView.isHidden = false
+      versionLabel.stringValue = "\(version)+g\(infoDict.shortCommitSHA ?? "")"
     }
 
-    loadLastPlaybackInfo()
-
-    recentFilesTableView.delegate = self
-    recentFilesTableView.dataSource = self
-    recentFilesTableView.action = #selector(self.onTableClicked)
-    recentFilesTableView.addTrackingArea(NSTrackingArea(rect: recentFilesTableView.bounds,
-                                        options: [.activeInKeyWindow, .mouseMoved], owner: self, userInfo: nil))
-    recentFilesTableView.addTrackingArea(NSTrackingArea(rect: recentFilesTableView.bounds,
-                                                        options: [.activeInKeyWindow, .mouseEnteredAndExited], owner: self, userInfo: nil))
-
+    playbackHistoryTableView.delegate = self
+    playbackHistoryTableView.dataSource = self
+    playbackHistoryTableView.action = #selector(self.onTableClicked)
     setMaterial(Preference.enum(for: .themeMaterial))
-
     observedPrefKeys.forEach { key in
       UserDefaults.standard.addObserver(self, forKeyPath: key.rawValue, options: .new, context: nil)
+    }
+    NotificationCenter.default.addObserver(forName: .iinaHistoryUpdated, object: nil, queue: .main) { [weak self] _ in
+      self?.reloadData()
     }
     reloadData()
   }
 
-  private func setMaterial(_ theme: Preference.Theme?) {
-    guard let window = window, let theme = theme else { return }
-    window.appearance = NSAppearance(iinaTheme: theme)
-    if #available(macOS 10.16, *) {
-      let gradientLayer = CAGradientLayer()
-      gradientLayer.colors = window.effectiveAppearance.isDark ?
-        [NSColor.black.withAlphaComponent(0.4).cgColor, NSColor.black.withAlphaComponent(0).cgColor] :
-        [NSColor.black.withAlphaComponent(0.1).cgColor, NSColor.black.withAlphaComponent(0).cgColor]
-      leftOverlayView.wantsLayer = true
-      leftOverlayView.layer = gradientLayer
+  @objc private func showBetaInfoPopover(_ sender: NSButton) {
+    let width = CGFloat(240)
+    let labels = [
+      "announcement",
+      "want_to_rollback",
+      "rollback",
+      "found_bug",
+      "bug_report"
+    ].enumerated().map { (index, key) in
+      let label = ui.label(key, wrapping: true, canCompress: false)
+      label.size(width: width)
+      if index == 0 {
+        label.textColor = .secondaryLabelColor
+        label.font = NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)
+      } else {
+        label.font = if index % 2 == 1 {
+          NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)
+        } else {
+          NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        }
+      }
+      label.setHTMLValue(ui.localized(key))
+      return label
     }
+    let view = NSView()
+    let stackView = ui.vStack(spacing: 10, labels)
+    view.addSubview(stackView)
+    stackView.padding(.all(20))
+    let popover = NSPopover()
+    popover.behavior = .transient
+    popover.contentViewController = NSViewController()
+    popover.contentViewController?.view = view
+    popover.contentSize = NSSize(width: width + 20 * 2, height: 200)
+    popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+  }
+
+  private func setMaterial(_ theme: Preference.Theme?) {
+    guard let window, let theme else { return }
+    window.appearance = NSAppearance(iinaTheme: theme)
   }
 
   @objc func onTableClicked() {
-    openRecentItemFromTable(recentFilesTableView.clickedRow)
+    openHistoryItemFromTable(playbackHistoryTableView.clickedRow)
   }
 
-  private func openRecentItemFromTable(_ rowIndex: Int) {
-    if let url = recentDocuments[at: rowIndex] {
-      player.openURL(url)
+  private func openHistoryItemFromTable(_ rowIndex: Int) {
+    guard let entry = playbackHistory[at: rowIndex], isAvailable(entry) else { return }
+    player.openURL(entry.url)
+  }
+
+  // MARK: - Row actions
+
+  private func entry(for sender: NSView) -> PlaybackHistory? {
+    playbackHistory[at: playbackHistoryTableView.row(for: sender)]
+  }
+
+  @objc func revealInHistoryAction(_ sender: NSButton) {
+    guard let entry = entry(for: sender) else { return }
+    AppDelegate.shared.historyWindow.reveal(entry)
+  }
+
+  @objc func showInFinderAction(_ sender: NSButton) {
+    guard let entry = entry(for: sender), entry.url.isFileURL, isAvailable(entry) else { return }
+    NSWorkspace.shared.activateFileViewerSelecting([entry.url])
+  }
+
+  @objc func deleteAction(_ sender: NSButton) {
+    guard let entry = entry(for: sender) else { return }
+    Utility.quickAskPanel("delete_history", sheetWindow: window) { respond in
+      guard respond == .alertFirstButtonReturn else { return }
+      HistoryController.shared.remove([entry])
     }
   }
 
-  func loadLastPlaybackInfo() {
-    if Preference.bool(for: .recordRecentFiles),
-      Preference.bool(for: .resumeLastPosition),
-      let lastFile = Preference.url(for: .iinaLastPlayedFilePath),
-      FileManager.default.fileExists(atPath: lastFile.path) {
-      // if last file exists
-      lastPlaybackURL = lastFile
-      lastFileContainerView.isHidden = false
-      lastFileContainerView.normalBackground = NSColor.initialWindowLastFileBackground
-      lastFileContainerView.hoverBackground = NSColor.initialWindowLastFileBackgroundHover
-      lastFileContainerView.pressedBackground = NSColor.initialWindowLastFileBackgroundPressed
-      lastFileIcon.image = #imageLiteral(resourceName: "history")
-      lastFileNameLabel.stringValue = lastFile.lastPathComponent
-      let lastPosition = Preference.double(for: .iinaLastPlayedFilePosition)
-      lastPositionLabel.stringValue = VideoTime(lastPosition).stringRepresentation
-      recentFilesTableTopConstraint.constant = 42
-    } else {
-      lastPlaybackURL = nil
-      lastFileContainerView.isHidden = true
-      recentFilesTableTopConstraint.constant = 24
-    }
+  private func isAvailable(_ entry: PlaybackHistory) -> Bool {
+    !entry.url.isFileURL || FileManager.default.fileExists(atPath: entry.url.path)
   }
 
   func reloadData() {
-    loadLastPlaybackInfo()
-    recentDocuments = makeRecentDocumentsList()
-    recentFilesTableView.reloadData()
-
-    if Logger.enabled && Logger.Level.preferred >= .verbose {
-      let last = lastPlaybackURL.flatMap { $0.resolvingSymlinksInPath().path } ?? "<none>"
-      Logger.log("InitialWindow.reloadData(): LastPlaybackURL: \(last)", level: .verbose)
-
-      for (index, url) in NSDocumentController.shared.recentDocumentURLs.enumerated() {
-        Logger.log("InitialWindow.reloadData(): RecentDocuments_Unfiltered[\(index)]: \(url.resolvingSymlinksInPath().path)", level: .verbose)
-      }
-
-      for (index, url) in recentDocuments.enumerated() {
-        Logger.log("InitialWindow.reloadData(): Loaded RecentDocuments[\(index)]: \(url.resolvingSymlinksInPath().path)", level: .verbose)
-      }
-    }
-    
-    if lastFileContainerView.isHidden && recentFilesTableView.numberOfRows > 0 {
-      recentFilesTableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+    guard loaded else { return }
+    playbackHistoryTableView.reloadData()
+    if playbackHistoryTableView.numberOfRows > 0 {
+      playbackHistoryTableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
     }
   }
 }
@@ -236,107 +289,44 @@ class InitialWindowController: NSWindowController {
 extension InitialWindowController: NSTableViewDelegate, NSTableViewDataSource {
 
   func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-    // uses custom highlight for table row
     return GrayHighlightRowView()
   }
 
-  func tableViewSelectionDidChange(_ notification: Notification) {
-    updateLastFileButtonHighlight()
-  }
-
   func numberOfRows(in tableView: NSTableView) -> Int {
-    return recentDocuments.count
+    return playbackHistory.count
   }
 
-  func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? {
-    let url = recentDocuments[row]
-    return [
-      "filename": url.lastPathComponent,
-      "docIcon": NSWorkspace.shared.icon(forFile: url.path)
-    ] as [String: Any]
-  }
+  func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+    let cell = tableView.makeView(withIdentifier: .playbackHistory, owner: self) as? PlaybackHistoryCellView
+      ?? PlaybackHistoryCellView(target: self)
+    cell.showsActions = tableView.isRowSelected(row)
 
-  // facilitates highlight on hover
-  override func mouseMoved(with event: NSEvent) {
-    let mouseLocation = event.locationInWindow
-    let point = recentFilesTableView.convert(mouseLocation, from: nil)
-    let rowIndex = recentFilesTableView.row(at: point)
-
-    if rowIndex >= 0 {
-      guard let rowView = recentFilesTableView.rowView(atRow: rowIndex, makeIfNecessary: false) as? GrayHighlightRowView else {
-        return
-      }
-
-      if (currentlyHoveredRow == rowView) {
-        return
-      }
-
-      rowView.setHoverHighlight()
-      currentlyHoveredRow?.unsetHoverHighlight()
-      currentlyHoveredRow = rowView
+    // History can change on a background thread between numberOfRows and this call, so don't index unchecked
+    guard let entry = playbackHistory[at: row] else { return cell }
+    let available = isAvailable(entry)
+    let isFile = entry.url.isFileURL
+    if isFile {
+      cell.imageView?.image = NSWorkspace.shared.icon(forFile: entry.url.path)
     } else {
-      currentlyHoveredRow?.unsetHoverHighlight()
-      currentlyHoveredRow = nil
+      cell.imageView?.image = .sf("network")
     }
-  }
-
-  override func mouseExited(with event: NSEvent) {
-    currentlyHoveredRow?.unsetHoverHighlight()
-    currentlyHoveredRow = nil
+    cell.textField?.stringValue = isFile ? entry.name : entry.title ?? entry.url.absoluteString
+    cell.textField?.textColor = available ? .controlTextColor : .disabledControlTextColor
+    cell.showInFinderButton.isHidden = !isFile || !available
+    return cell
   }
 
   override func keyDown(with event: NSEvent) {
     let keyChar = KeyCodeHelper.keyMap[event.keyCode]?.0
     switch keyChar {
       case "ENTER", "KP_ENTER":  // RETURN or (keypad ENTER)
-        if recentFilesTableView.selectedRow >= 0 {
-          // If user selected a row in the table using the keyboard, use that
-          openRecentItemFromTable(recentFilesTableView.selectedRow)
-        } else if let lastURL = lastPlaybackURL {
-          // If no row selected in table, most recent file button is selected. Use that if it exists
-          player.openURL(lastURL)
-        } else if recentFilesTableView.numberOfRows > 0 {
-          // Most recent file no longer exists? Try to load next one
-          openRecentItemFromTable(0)
-        }
-      case "DOWN":  // DOWN arrow
-        if recentDocuments.count == 0 || (recentFilesTableView.selectedRow >= recentFilesTableView.numberOfRows - 1) {
-          super.keyDown(with: event)  // invalid command: beep at user
-        } else {
-          // default: let recentFilesTableView handle it
-          recentFilesTableView.keyDown(with: event)
-        }
-      case "UP":  // UP arrow
-        if !lastFileContainerView.isHidden {   // recent file btn is displayed?
-          if recentFilesTableView.selectedRow == -1 {  // ...and recent file btn already highlighted?
-            super.keyDown(with: event)  // invalid command: beep at user
-            return
-          } else if recentFilesTableView.selectedRow == 0 {  // ... top row of table is highlighted?
-            // yes: deselect all rows of table. This will fire selectionChanged which will highlight lastFileContainerView
-            recentFilesTableView.selectRowIndexes(IndexSet(), byExtendingSelection: false)
-            return
-          }
-        } else if recentFilesTableView.selectedRow == 0 || recentDocuments.isEmpty {
-          super.keyDown(with: event)  // invalid command: beep at user
-          return
-        }
-        // default: let recentFilesTableView handle it
-        recentFilesTableView.keyDown(with: event)
+        openHistoryItemFromTable(playbackHistoryTableView.selectedRow)
+      case "DOWN", "UP":  // DOWN or UP arrow: the table moves the selection and scrolls
+        playbackHistoryTableView.keyDown(with: event)
       default:
         super.keyDown(with: event)
     }
   }
-
-  func updateLastFileButtonHighlight() {
-    if recentFilesTableView.selectedRow >= 0 {
-      // remove "LastFile" button highlight
-      lastFileContainerView.layer?.backgroundColor = NSColor.initialWindowActionButtonBackground.cgColor
-    } else {
-      // re-highlight "LastFile" button
-      lastFileContainerView.layer?.backgroundColor = NSColor.initialWindowLastFileBackground.cgColor
-    }
-  }
-
 }
 
 
@@ -351,114 +341,134 @@ class InitialWindowContentView: NSView {
   }
 
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-    return player.openFromPasteboard(sender)
+    return player.openFromPasteboard(sender, useGlobalOpenRouting: true)
   }
 
 }
 
 
-class InitialWindowViewActionButton: NSView {
-
-  var normalBackground = NSColor.initialWindowActionButtonBackground {
+fileprivate class GrayHighlightRowView: NSTableRowView {
+  override var isSelected: Bool {
     didSet {
-      self.layer?.backgroundColor = normalBackground.cgColor
-    }
-  }
-  var hoverBackground = NSColor.initialWindowActionButtonBackgroundHover
-  var pressedBackground = NSColor.initialWindowActionButtonBackgroundPressed
-
-  override func awakeFromNib() {
-    self.wantsLayer = true
-    self.layer?.cornerRadius = 6
-    self.layer?.backgroundColor = normalBackground.cgColor
-    self.addTrackingArea(NSTrackingArea(rect: self.bounds, options: [.activeInKeyWindow, .mouseEnteredAndExited], owner: self, userInfo: nil))
-  }
-
-  override func mouseEntered(with event: NSEvent) {
-    if let windowController = window?.windowController as? InitialWindowController {
-      if windowController.recentFilesTableView.selectedRow >= 0 {
-        self.layer?.backgroundColor = NSColor.initialWindowActionButtonBackgroundHover.cgColor
-      } else {
-        self.layer?.backgroundColor = hoverBackground.cgColor
+      for case let cell as PlaybackHistoryCellView in subviews {
+        cell.showsActions = isSelected
       }
     }
   }
 
-  override func mouseExited(with event: NSEvent) {
-    self.layer?.backgroundColor = normalBackground.cgColor
-    if let windowController = window?.windowController as? InitialWindowController {
-      windowController.updateLastFileButtonHighlight()
-    }
+  override func drawSelection(in dirtyRect: NSRect) {
+    NSColor.initialWindowRowHighlight.setFill()
+    NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4).fill()
   }
-
-  override func mouseDown(with event: NSEvent) {
-    self.layer?.backgroundColor = pressedBackground.cgColor
-    if self.identifier == .openFile {
-      AppDelegate.shared.openFile(self)
-    } else if self.identifier == .openURL {
-      AppDelegate.shared.openURL(self)
-    } else if self.identifier == .openUPnP {
-      AppDelegate.shared.showUPnPBrowser(self)
-    } else {
-      if let lastFile = Preference.url(for: .iinaLastPlayedFilePath),
-        let windowController = window?.windowController as? InitialWindowController {
-        windowController.player.openURL(lastFile)
-      }
-    }
-  }
-
-  override func mouseUp(with event: NSEvent) {
-    self.layer?.backgroundColor = hoverBackground.cgColor
-  }
-
 }
 
+fileprivate class PlaybackHistoryCellView: NSTableCellView {
+  private static let fadeWidth: CGFloat = 24
 
-class BetaIndicatorView: NSView {
+  let showInFinderButton: NSButton
+  private let actionsView: NSStackView
+  private let labelFadeMask = CAGradientLayer()
 
-  @IBOutlet var betaPopover: NSPopover!
-  @IBOutlet var announcementLabel: NSTextField!
-  @IBOutlet var text1: NSTextField!
-  @IBOutlet var text2: NSTextField!
-
-  override func awakeFromNib() {
-    let buildType = InfoDictionary.shared.buildType
-    switch buildType {
-    case .nightly:
-      self.layer?.backgroundColor = NSColor.initialWindowNightlyLabel.cgColor
-    case .beta:
-      self.layer?.backgroundColor = NSColor.initialWindowBetaLabel.cgColor
-    case .debug:
-      self.layer?.backgroundColor = NSColor.initialWindowDebugLabel.cgColor
-    default:
-      break
-    }
-
-    announcementLabel.stringValue = String(format: NSLocalizedString("initial.announcement", comment: "Version announcement"), buildType.rawValue)
-    text1.setHTMLValue(NSLocalizedString("initial." + buildType.rawValue.lowercased() + ".desc", comment: "Build type desc"))
-    text2.setHTMLValue(NSLocalizedString("initial.bug_report", comment: "Bug report desc"))
-
-    self.layer?.cornerRadius = 4
-    self.addTrackingArea(NSTrackingArea(rect: self.bounds, options: [.activeInKeyWindow, .mouseEnteredAndExited], owner: self, userInfo: nil))
-  }
-
-  override func mouseEntered(with event: NSEvent) {
-    guard InfoDictionary.shared.buildType != .debug else { return }
-    NSCursor.pointingHand.push()
-  }
-
-  override func mouseExited(with event: NSEvent) {
-    guard InfoDictionary.shared.buildType != .debug else { return }
-    NSCursor.pop()
-  }
-
-  override func mouseUp(with event: NSEvent) {
-    guard InfoDictionary.shared.buildType != .debug else { return }
-    if betaPopover.isShown {
-      betaPopover.close()
-    } else {
-      betaPopover.show(relativeTo: self.bounds, of: self, preferredEdge: .maxX)
+  var showsActions = false {
+    didSet {
+      actionsView.isHidden = !showsActions
+      textField?.layer?.mask = showsActions ? labelFadeMask : nil
     }
   }
 
+  init(target: AnyObject) {
+    let revealInHistoryButton = Self.makeButton(symbols: "clock.arrow.trianglehead.counterclockwise.rotate.90", "clock.arrow.circlepath",
+                                                tooltip: ui.localized("reveal_in_history"),
+                                                target: target, action: #selector(InitialWindowController.revealInHistoryAction(_:)))
+    showInFinderButton = Self.makeButton(symbols: "finder", "folder",
+                                         tooltip: UIHelper.shared.localized("history_window.menu.show_in_finder"),
+                                         target: target, action: #selector(InitialWindowController.showInFinderAction(_:)))
+    let deleteButton = Self.makeButton(symbols: "trash",
+                                       tooltip: UIHelper.shared.localized("history_window.menu.delete"),
+                                       target: target, action: #selector(InitialWindowController.deleteAction(_:)))
+    actionsView = ui.hStack(spacing: 2, revealInHistoryButton, showInFinderButton, deleteButton)
+    super.init(frame: .zero)
+    identifier = .playbackHistory
+
+    let icon = ui.image(nil, size: 20)
+    icon.translatesAutoresizingMaskIntoConstraints = false
+    let label = NSTextField(labelWithString: "")
+    label.translatesAutoresizingMaskIntoConstraints = false
+    label.lineBreakMode = .byTruncatingMiddle
+    label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    label.wantsLayer = true
+    imageView = icon
+    textField = label
+    addSubview(icon)
+    addSubview(label)
+    icon.padding(.leading(8))
+    icon.center(.y)
+    label.spacing(.leading(6), to: icon)
+    label.padding(.trailing(8))
+    label.center(.y)
+
+    labelFadeMask.colors = [NSColor.black.cgColor, NSColor.clear.cgColor]
+
+    actionsView.isHidden = true
+    addSubview(actionsView)
+    actionsView.padding(.trailing(4))
+    actionsView.center(.y)
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func layout() {
+    super.layout()
+    guard let label = textField, label.frame.width > 0 else { return }
+    let isRTL = userInterfaceLayoutDirection == .rightToLeft
+    let fadeEnd = isRTL ? label.frame.maxX - actionsView.frame.maxX : actionsView.frame.minX - label.frame.minX
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    labelFadeMask.startPoint = CGPoint(x: isRTL ? 1 : 0, y: 0.5)
+    labelFadeMask.endPoint = CGPoint(x: isRTL ? 0 : 1, y: 0.5)
+    labelFadeMask.frame = label.bounds
+    labelFadeMask.locations = [fadeEnd - Self.fadeWidth, fadeEnd].map { ($0 / label.frame.width) as NSNumber }
+    CATransaction.commit()
+  }
+
+  private static func makeButton(symbols: String..., tooltip: String, target: AnyObject, action: Selector) -> NSButton {
+    let image = NSImage.sf(symbols, withConfiguration: .init(pointSize: 15, weight: .regular))!
+    let button = NSButton(image: image, target: target, action: action)
+    button.translatesAutoresizingMaskIntoConstraints = false
+    button.isBordered = false
+    button.bezelStyle = .accessoryBarAction
+    button.contentTintColor = .secondaryLabelColor
+    button.toolTip = tooltip
+    button.setAccessibilityLabel(tooltip)
+    button.size(width: 26, height: 26)
+    return button
+  }
+}
+
+class GradientOverlayView: NSView {
+  private let gradientLayer = CAGradientLayer()
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    layer = gradientLayer
+    updateColors()
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    updateColors()
+  }
+
+  private func updateColors() {
+    gradientLayer.colors = effectiveAppearance.isDark ?
+      [NSColor.black.withAlphaComponent(0.4).cgColor, NSColor.black.withAlphaComponent(0.1).cgColor] :
+      [NSColor.black.withAlphaComponent(0.1).cgColor, NSColor.black.withAlphaComponent(0).cgColor]
+  }
 }
