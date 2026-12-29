@@ -2,19 +2,53 @@
 <img height="256" src="https://iina.io/img/icon.png">
 </p>
 
-<h1 align="center">IINA</h1>
+<h1 align="center">IINA DLNA</h1>
 
-<p align="center">IINA is the <b>modern</b> video player for macOS.</p>
+<p align="center">An unofficial fork of <a href="https://github.com/iina/iina">IINA</a>, the <b>modern</b> video player for macOS, with UPnP/DLNA browsing and downloads.</p>
 
 <p align="center">
-<a href="https://iina.io/">Website</a> ·
-<a href="https://github.com/iina/iina/releases">Releases</a> ·
-<a href="https://t.me/IINAUsers">Telegram Group</a>
+<a href="https://github.com/jgkme/iina-dlna/releases/latest">Download</a> ·
+<a href="https://github.com/jgkme/iina-dlna/releases">All releases</a> ·
+<a href="https://github.com/iina/iina">Upstream IINA</a>
 </p>
 
 ---
-[![Crowdin](https://badges.crowdin.net/iina/localized.svg)](https://crowdin.com/project/iina)
-## Features
+## UPnP/DLNA features
+
+* **Automatic discovery** of UPnP/DLNA media servers on your local network, such as MiniDLNA
+* **Remote servers** added by address, including libraries reached over Tailscale or another VPN
+* **Download to your Mac** one video or a batch, with progress and cancel controls
+* **Auto-play next** in natural episode order, with working next and previous controls
+* **Browse and search** folders, sort by title, duration, date, or size, and choose which columns to show
+* **Favorites** for quick access to the folders you use most
+* **Auto-refresh** to pick up new files on the server
+
+## Getting started
+
+1. Download the latest zip from the [releases page](https://github.com/jgkme/iina-dlna/releases/latest). Requires macOS 12 or later.
+2. Unzip it and move `IINA.app` to Applications.
+3. These builds are ad-hoc signed. If macOS blocks the first launch, go to **System Settings → Privacy & Security** and click **Open Anyway**.
+4. Click **DLNA…** on the welcome window, or choose **File → Open UPnP/DLNA Browser…**. Allow local network access when asked.
+5. Double-click a server to browse it, then double-click a video to play it.
+
+### Add a remote server
+
+Click **+** next to the device list and enter the server's description URL, for example `http://192.168.1.10:8200/rootDesc.xml`. If you enter only `host:port`, `/rootDesc.xml` is assumed. Saved servers reconnect automatically, and media is streamed through the same address you connected with.
+
+### Download videos
+
+Select a video and click **Download**, or right-click it and choose **Download…**. Hold ⌘ or ⇧ to select several videos and save them into one folder. Downloads keep running while you watch something else.
+
+### Favorites and settings
+
+Right-click a folder to add it to Favorites. To remove one, right-click it in the Favorites list or select it and press Delete.
+
+Right-click **Refresh** to open the browser settings for auto-play next, auto-refresh, and what happens to the browser when a video closes.
+
+> [!NOTE]
+> This fork is not affiliated with or supported by the IINA project. Installing an update offered by the official IINA updater replaces this build and removes the DLNA features.
+
+## IINA features
 
 * Based on [mpv](https://github.com/mpv-player/mpv), which provides the best decoding capacity on macOS
 * Designed with modern versions of macOS (12.0+) in mind
@@ -31,7 +65,7 @@
 * Command line tool and browser extensions provided
 * In active development
 
-## Downloading
+## Official IINA downloads
 
 You can get IINA through several sources. For the latest stable and beta releases, visit the [GitHub release page](https://github.com/iina/iina/releases) or the [IINA official website](https://iina.io/). If you want to try out the latest features and improvements before they are officially released, you can download the nightly builds from our [Nightly Download Page](https://iina.io/nightly/).
 
